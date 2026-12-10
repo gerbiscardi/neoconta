@@ -597,7 +597,36 @@ try {
     }));
     assert.equal(overPay.status, 400);
 
-    // Link explicit ARCA invoice CAE
+    // Reject unverified browser CAE -> must return 422 and mark pendiente_conciliacion
+    const fakeArca = await billingRoute.PUT(makeReq('/api/vitacore/billing', {
+        method: 'PUT',
+        cookie: cookies.vAdmin,
+        body: {
+            recordId: chJson.record.id,
+            action: 'link_arca_invoice',
+            invoice: { cae: '99999999999999', invoiceNumber: '00001-00000099' }
+        }
+    }));
+    assert.equal(fakeArca.status, 422);
+    assert.equal((await fakeArca.json()).record.invoiceStatus, 'pendiente_conciliacion');
+
+    // Seed authentic ARCA fiscal invoice in Prisma for clinica_a matching patient DNI & amount
+    await prisma.invoice.create({
+        data: {
+            userId: 'clinica_a',
+            cbteTipo: 11,
+            cbteDesde: 42,
+            cbteHasta: 42,
+            impTotal: 30000,
+            docTipo: 96,
+            docNro: '30444555',
+            cae: '76501234567890',
+            caeVto: '20261225',
+            afipResponse: JSON.stringify({ resultado: 'A', cae: '76501234567890', status: 'aprobado' })
+        }
+    });
+
+    // Link explicit verified ARCA invoice CAE
     const linkArca = await billingRoute.PUT(makeReq('/api/vitacore/billing', {
         method: 'PUT',
         cookie: cookies.vAdmin,
@@ -609,7 +638,7 @@ try {
     }));
     assert.equal(linkArca.status, 200);
     assert.equal((await linkArca.json()).record.invoiceStatus, 'facturado_arca');
-    ok('Cobros parciales, rechazo de sobrepago y vinculación explícita de comprobante ARCA (CAE)');
+    ok('Cobros parciales, rechazo de sobrepago y vinculación verificada de comprobante ARCA (CAE)');
 
     // Reconstructible operational & financial report
     const repRes = await reportsRoute.GET(makeReq(`/api/vitacore/reports?dateFrom=2026-12-01&dateTo=2026-12-31`, { cookie: cookies.vAdmin }));

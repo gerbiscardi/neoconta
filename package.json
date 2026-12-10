@@ -42,6 +42,7 @@
     "@tailwindcss/postcss": "^4",
     "eslint": "^9",
     "eslint-config-next": "16.1.6",
+    "playwright-core": "^1.65.2",
     "tailwindcss": "^4"
   }
 }

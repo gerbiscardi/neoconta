@@ -164,7 +164,8 @@ try {
     assert.equal(await prisma.patient.count({ where: { userId: 'clinic_a' } }), 0);
     ok('Dry-run simula migración completa sin escribir en SQLite');
 
-    const run1 = await migrateTenantVitacoreJsonToPrisma('clinic_a', { dryRun: false });
+    const manifestPath = path.join(tmpDir, 'manifest.json');
+    const run1 = await migrateTenantVitacoreJsonToPrisma('clinic_a', { dryRun: false, manifestPath });
     assert.equal(run1.migrated.patients, 1);
     assert.equal(run1.migrated.consultations, 1);
     assert.equal(run1.migrated.appointments, 1);
@@ -180,9 +181,7 @@ try {
     assert.equal(run2.skippedExisting.consultations, 1);
     ok('Re-ejecución de migración es estrictamente idempotente (0 duplicados)');
 
-    const manifestPath = path.join(tmpDir, 'manifest.json');
-    await fs.writeFile(manifestPath, JSON.stringify({ tenants: [run1] }, null, 2));
-    const rb = await rollbackVitacoreMigration(manifestPath);
+    const rb = await rollbackVitacoreMigration(manifestPath, { tenantId: 'clinic_a' });
     assert.equal(rb.success, true);
     assert.equal(rb.rolledBack.patients, 1);
     assert.equal(rb.rolledBack.consultations, 1);

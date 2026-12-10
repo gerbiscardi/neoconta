@@ -186,6 +186,23 @@ async function runTests() {
             await prisma.user.create({ data: u });
         }
 
+        // Seed verified professional profile with matrícula for profA (mandatory since Fase 4 review)
+        await prisma.vitacoreProfessionalProfile.create({
+            data: {
+                userId: ids.clienteA,
+                accountId: ids.profA,
+                role: 'vitacore-professional',
+                nombre: 'Dr. Test Prof',
+                email: `${ids.profA}@example.test`,
+                specialty: 'medicina_general',
+                matricula: 'MN-TEST-001',
+                canPrescribe: true,
+                canOrderStudies: true,
+                canSignClinicalNotes: true,
+                status: 'active'
+            }
+        });
+
         // Seed isolated users.json mirror alongside Prisma
         const isolatedUsers = JSON.parse(await fs.readFile(isolatedUsersJsonPath, 'utf-8'));
         for (const u of createdUsers) {
