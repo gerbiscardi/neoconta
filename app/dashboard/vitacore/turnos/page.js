@@ -1,235 +1,390 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback, Suspense } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { 
-    Calendar as CalendarIcon, Clock, User, Phone, Plus, Search, Filter, 
-    CheckCircle2, AlertCircle, MessageCircle, X, ChevronLeft, ChevronRight, 
-    Award, ArrowRight, HeartPulse, Users, ShieldAlert, Sparkles, Check, Trash2, Receipt
+import { useRouter, useSearchParams } from "next/navigation";
+import {
+    Calendar,
+    Clock,
+    Plus,
+    ChevronLeft,
+    ChevronRight,
+    MessageCircle,
+    RefreshCw,
+    Stethoscope,
+    Receipt,
+    UserCheck,
+    X,
+    AlertCircle,
+    History,
+    CalendarClock
 } from "lucide-react";
-import MedicalInvoiceModal from "@/app/components/MedicalInvoiceModal";
-import WhatsAppModal from "@/app/components/WhatsAppModal";
 import VitacoreHeader from "@/app/components/VitacoreHeader";
+import WhatsAppModal from "@/app/components/WhatsAppModal";
 
-export default function VitacoreTurnosPage() {
+const STATUS_META = {
+    reservado: { label: "Reservado", cls: "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300" },
+    confirmado: { label: "Confirmado", cls: "bg-blue-100 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300" },
+    en_espera: { label: "En espera", cls: "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300" },
+    en_atencion: { label: "En atención", cls: "bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300" },
+    atendido: { label: "Atendido", cls: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300" },
+    ausente: { label: "Ausente", cls: "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300" },
+    cancelado: { label: "Cancelado", cls: "bg-slate-100 text-slate-500 line-through dark:bg-slate-900 dark:text-slate-500" }
+};
+
+const REMINDER_BADGE = {
+    sin_enviar: { label: "Sin recordatorio", cls: "text-slate-400" },
+    enlace_generado: { label: "Enlace WhatsApp generado (entrega no verificada)", cls: "text-amber-600 dark:text-amber-400" },
+    confirmado_paciente: { label: "Confirmado por paciente", cls: "text-emerald-600 dark:text-emerald-400" },
+    fallido: { label: "Fallido", cls: "text-rose-600" }
+};
+
+function getWeekBounds(anchorDate) {
+    const d = new Date(`${anchorDate}T00:00:00Z`);
+    const day = d.getUTCDay();
+    const diffToMon = (day + 6) % 7;
+    const mon = new Date(d);
+    mon.setUTCDate(d.getUTCDate() - diffToMon);
+    const days = [];
+    for (let i = 0; i < 7; i++) {
+        const cur = new Date(mon);
+        cur.setUTCDate(mon.getUTCDate() + i);
+        days.push(cur.toISOString().split("T")[0]);
+    }
+    return { dateFrom: days[0], dateTo: days[6], days };
+}
+
+function VitacoreTurnosContent() {
     const router = useRouter();
+    const searchParams = useSearchParams();
     const [currentUser, setCurrentUser] = useState(null);
     const [loading, setLoading] = useState(true);
-    
-    // Data states
-    const [appointments, setAppointments] = useState([]);
-    const [patients, setPatients] = useState([]);
-    const [professionals, setProfessionals] = useState([]);
+    const [error, setError] = useState("");
+    const [notice, setNotice] = useState("");
 
-    // Filters
-    const [selectedDate, setSelectedDate] = useState(() => new Date().toISOString().split('T')[0]);
+    const [viewMode, setViewMode] = useState("day"); // "day" | "week"
+    const [selectedDate, setSelectedDate] = useState(() => new Date().toISOString().split("T")[0]);
     const [selectedProfessional, setSelectedProfessional] = useState("");
     const [statusFilter, setStatusFilter] = useState("all");
 
-    // Modal state
-    const [isModalOpen, setIsModalOpen] = useState(false);
-    const [patientSearch, setPatientSearch] = useState("");
-    const [showPatientDropdown, setShowPatientDropdown] = useState(false);
+    const [appointments, setAppointments] = useState([]);
+    const [patients, setPatients] = useState([]);
+    const [professionals, setProfessionals] = useState([]);
+    const [services, setServices] = useState([]);
+    const [clinicConfig, setClinicConfig] = useState(null);
 
-    // ARCA Invoicing states
-    const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(false);
-    const [selectedPatientForInvoice, setSelectedPatientForInvoice] = useState(null);
-    const [invoiceReason, setInvoiceReason] = useState("Consulta Médica");
-
-    // WhatsApp Modal states
-    const [isWhatsAppModalOpen, setIsWhatsAppModalOpen] = useState(false);
-    const [selectedAppForWhatsApp, setSelectedAppForWhatsApp] = useState(null);
-
-    const [newAppointment, setNewAppointment] = useState({
+    // New appointment modal + availability
+    const [isCreateOpen, setIsCreateOpen] = useState(false);
+    const [availability, setAvailability] = useState(null);
+    const [loadingSlots, setLoadingSlots] = useState(false);
+    const [formError, setFormError] = useState("");
+    const [submitting, setSubmitting] = useState(false);
+    const [newApp, setNewApp] = useState({
         patientId: "",
         patientName: "",
-        patientDni: "",
         patientPhone: "",
-        patientObraSocial: "Particular",
         professionalId: "",
-        professionalName: "",
-        professionalSpecialty: "",
-        date: new Date().toISOString().split('T')[0],
+        serviceId: "",
+        locationId: "sede_principal",
+        resourceId: "",
+        date: new Date().toISOString().split("T")[0],
         time: "09:00",
-        consultationType: "Consulta General",
+        durationMinutes: 30,
         reason: ""
     });
-    const [submitting, setSubmitting] = useState(false);
 
-    useEffect(() => {
-        const userStr = localStorage.getItem("neoconta_user");
-        if (!userStr) {
-            router.push("/login");
-        } else {
-            const user = JSON.parse(userStr);
-            setCurrentUser(user);
-            const targetUserId = (user.role === 'vitacore-professional' || user.role === 'vitacore-receptionist') ? user.parentId : user.id;
-            fetchInitialData(targetUserId, selectedDate);
-        }
-    }, [router, selectedDate]);
+    // Reschedule & History modals
+    const [rescheduleTarget, setRescheduleTarget] = useState(null);
+    const [rescheduleForm, setRescheduleForm] = useState({ date: "", time: "", durationMinutes: 30, reason: "" });
+    const [historyTarget, setHistoryTarget] = useState(null);
 
-    const fetchInitialData = async (userId, dateStr) => {
+    // WhatsApp modal
+    const [whatsAppTarget, setWhatsAppTarget] = useState(null);
+
+    const getTenantId = (u) => {
+        if (!u) return null;
+        return ["vitacore-professional", "vitacore-receptionist", "vitacore-admin"].includes(u.role)
+            ? u.parentId
+            : u.id;
+    };
+
+    const loadData = useCallback(async (user, dateStr, mode) => {
+        const tenantId = getTenantId(user);
+        if (!tenantId) return;
         try {
             setLoading(true);
-            const [appRes, patRes, profRes] = await Promise.all([
-                fetch(`/api/vitacore/appointments?userId=${userId}&date=${dateStr}`),
-                fetch(`/api/vitacore/patients?userId=${userId}`),
-                fetch(`/api/vitacore/professionals?userId=${userId}`)
+            setError("");
+            const appQuery = mode === "week"
+                ? (() => {
+                    const { dateFrom, dateTo } = getWeekBounds(dateStr);
+                    return `dateFrom=${dateFrom}&dateTo=${dateTo}`;
+                })()
+                : `date=${dateStr}`;
+
+            const [appRes, patRes, profRes, cfgRes, svcRes] = await Promise.all([
+                fetch(`/api/vitacore/appointments?userId=${encodeURIComponent(tenantId)}&${appQuery}`),
+                fetch(`/api/vitacore/patients?userId=${encodeURIComponent(tenantId)}`),
+                fetch(`/api/vitacore/professionals?userId=${encodeURIComponent(tenantId)}`),
+                fetch(`/api/vitacore/clinic-config?userId=${encodeURIComponent(tenantId)}`),
+                fetch(`/api/vitacore/services?userId=${encodeURIComponent(tenantId)}`).catch(() => ({ json: async () => ({ services: [] }) }))
             ]);
 
-            const appData = await appRes.json();
-            const patData = await patRes.json();
-            const profData = await profRes.json();
+            const [appData, patData, profData, cfgData, svcData] = await Promise.all([
+                appRes.json(),
+                patRes.json(),
+                profRes.json(),
+                cfgRes.json(),
+                svcRes.json ? svcRes.json() : { services: [] }
+            ]);
 
-            if (appData.success) setAppointments(appData.appointments || []);
+            if (!appRes.ok) {
+                setError(appData.error || "Error al cargar turnos.");
+            } else {
+                setAppointments(appData.appointments || []);
+            }
             if (patData.success) setPatients(patData.patients || []);
             if (profData.success) setProfessionals(profData.professionals || []);
-        } catch (error) {
-            console.error("Error loading Vitacore turnos data:", error);
+            if (cfgData.success) setClinicConfig(cfgData.config || null);
+            if (svcData?.success) setServices(svcData.services || []);
+        } catch {
+            setError("Error de conexión al cargar la agenda.");
         } finally {
             setLoading(false);
         }
-    };
+    }, []);
 
-    const targetUserId = (currentUser?.role === 'vitacore-professional' || currentUser?.role === 'vitacore-receptionist') ? currentUser.parentId : currentUser?.id;
-
-    // Handle status change
-    const handleStatusChange = async (appointmentId, newStatus) => {
-        try {
-            const res = await fetch('/api/vitacore/appointments', {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    userId: targetUserId,
-                    appointmentId,
-                    updatedData: { status: newStatus }
-                })
-            });
-
-            if (res.ok) {
-                setAppointments(prev => prev.map(a => a.id === appointmentId ? { ...a, status: newStatus } : a));
-            }
-        } catch (error) {
-            console.error("Error updating appointment status:", error);
-        }
-    };
-
-    // Handle Delete Turno
-    const handleDeleteAppointment = async (appointmentId) => {
-        if (!confirm("¿Está seguro de eliminar este turno de la agenda?")) return;
-        try {
-            const res = await fetch(`/api/vitacore/appointments?userId=${targetUserId}&appointmentId=${appointmentId}`, {
-                method: 'DELETE'
-            });
-            if (res.ok) {
-                setAppointments(prev => prev.filter(a => a.id !== appointmentId));
-            }
-        } catch (error) {
-            console.error("Error deleting appointment:", error);
-        }
-    };
-
-    // Create Appointment
-    const handleCreateAppointment = async (e) => {
-        e.preventDefault();
-        if (!newAppointment.patientName || !newAppointment.date || !newAppointment.time) {
-            alert("Por favor complete el nombre del paciente, fecha y horario.");
+    useEffect(() => {
+        const raw = localStorage.getItem("neoconta_user");
+        if (!raw) {
+            router.push("/login");
             return;
         }
+        const user = JSON.parse(raw);
+        setCurrentUser(user);
+        loadData(user, selectedDate, viewMode);
+    }, [router, selectedDate, viewMode, loadData]);
 
-        setSubmitting(true);
-        try {
-            const prof = professionals.find(p => p.id === newAppointment.professionalId) || currentUser;
-
-            const payload = {
-                userId: targetUserId,
-                appointment: {
-                    ...newAppointment,
-                    professionalName: prof.nombre || currentUser.nombre,
-                    professionalSpecialty: prof.specialty || 'Médico'
+    useEffect(() => {
+        if (searchParams?.get("new") === "1") {
+            setIsCreateOpen(true);
+            const prePatId = searchParams.get("patientId");
+            if (prePatId && patients.length > 0) {
+                const found = patients.find(p => p.id === prePatId);
+                if (found) {
+                    setNewApp(prev => ({
+                        ...prev,
+                        patientId: found.id,
+                        patientName: found.name,
+                        patientPhone: found.phone || ""
+                    }));
                 }
-            };
-
-            const res = await fetch('/api/vitacore/appointments', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            });
-
-            const data = await res.json();
-            if (res.ok && data.success) {
-                if (newAppointment.date === selectedDate) {
-                    setAppointments(prev => [...prev, data.appointment].sort((a, b) => a.time.localeCompare(b.time)));
-                }
-                setIsModalOpen(false);
-                setNewAppointment({
-                    patientId: "",
-                    patientName: "",
-                    patientDni: "",
-                    patientPhone: "",
-                    patientObraSocial: "Particular",
-                    professionalId: "",
-                    professionalName: "",
-                    professionalSpecialty: "",
-                    date: selectedDate,
-                    time: "09:00",
-                    consultationType: "Consulta General",
-                    reason: ""
-                });
-                setPatientSearch("");
-            } else {
-                alert(data.error || "Error al crear el turno.");
             }
-        } catch (error) {
-            console.error("Error creating appointment:", error);
-            alert("Error de conexión al guardar el turno.");
+        }
+    }, [searchParams, patients]);
+
+    // Load live slot availability when date/professional/duration changes in create modal
+    useEffect(() => {
+        if (!isCreateOpen || !currentUser || !newApp.date) return;
+        const tenantId = getTenantId(currentUser);
+        if (!tenantId) return;
+
+        let cancelled = false;
+        setLoadingSlots(true);
+        const qs = new URLSearchParams({
+            userId: tenantId,
+            mode: "availability",
+            date: newApp.date,
+            durationMinutes: String(newApp.durationMinutes || 30)
+        });
+        if (newApp.professionalId) qs.set("professionalId", newApp.professionalId);
+        if (newApp.locationId) qs.set("locationId", newApp.locationId);
+        if (newApp.resourceId) qs.set("resourceId", newApp.resourceId);
+
+        fetch(`/api/vitacore/schedules?${qs.toString()}`)
+            .then(r => r.json())
+            .then(d => {
+                if (!cancelled && d.success) setAvailability(d.availability);
+            })
+            .catch(() => {})
+            .finally(() => {
+                if (!cancelled) setLoadingSlots(false);
+            });
+        return () => { cancelled = true; };
+    }, [isCreateOpen, currentUser, newApp.date, newApp.professionalId, newApp.locationId, newApp.resourceId, newApp.durationMinutes]);
+
+    const tenantId = getTenantId(currentUser);
+    const canClinical = ["cliente", "admin", "user", "vitacore-professional"].includes(currentUser?.role);
+    const canBilling = ["cliente", "admin", "user", "vitacore-admin", "vitacore-receptionist"].includes(currentUser?.role);
+
+    const shiftDate = (days) => {
+        const d = new Date(`${selectedDate}T00:00:00Z`);
+        d.setUTCDate(d.getUTCDate() + days);
+        setSelectedDate(d.toISOString().split("T")[0]);
+    };
+
+    const handleStatusChange = async (app, nextStatus, openFicha = false) => {
+        setError("");
+        setNotice("");
+        try {
+            const res = await fetch("/api/vitacore/appointments", {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    userId: tenantId,
+                    appointmentId: app.id,
+                    updatedData: { status: nextStatus }
+                })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                setError(data.error || "Transición de estado rechazada.");
+                return;
+            }
+            if (openFicha && app.patientId) {
+                router.push(`/dashboard/vitacore/${app.patientId}?appointmentId=${encodeURIComponent(app.id)}`);
+                return;
+            }
+            await loadData(currentUser, selectedDate, viewMode);
+        } catch {
+            setError("Error de conexión al actualizar estado.");
+        }
+    };
+
+    const handleCreate = async (e) => {
+        e.preventDefault();
+        setFormError("");
+        if (!newApp.patientName.trim() || !newApp.date || !newApp.time) {
+            setFormError("Paciente, fecha y hora son obligatorios.");
+            return;
+        }
+        try {
+            setSubmitting(true);
+            const prof = professionals.find(p => p.id === newApp.professionalId || p.accountId === newApp.professionalId);
+            const loc = (clinicConfig?.locations || []).find(l => l.id === newApp.locationId);
+            const resItem = (clinicConfig?.resources || []).find(r => r.id === newApp.resourceId);
+            const svc = services.find(s => s.id === newApp.serviceId);
+
+            const res = await fetch("/api/vitacore/appointments", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    userId: tenantId,
+                    appointment: {
+                        patientId: newApp.patientId || null,
+                        patientName: newApp.patientName.trim(),
+                        patientPhone: newApp.patientPhone,
+                        professionalId: prof?.accountId || prof?.id || null,
+                        professionalName: prof?.nombre || currentUser?.nombre || "Director Clínico",
+                        professionalSpecialty: prof?.specialty || svc?.specialty || "medicina_general",
+                        serviceId: svc?.id || null,
+                        serviceName: svc?.name || "Consulta General",
+                        consultationType: svc?.name || "Consulta General",
+                        locationId: newApp.locationId || "sede_principal",
+                        locationName: loc?.name || "Sede Principal",
+                        resourceId: newApp.resourceId || null,
+                        resourceName: resItem?.name || null,
+                        date: newApp.date,
+                        time: newApp.time,
+                        durationMinutes: Number(newApp.durationMinutes) || 30,
+                        reason: newApp.reason
+                    }
+                })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                setFormError(data.error || "No se pudo agendar el turno.");
+                return;
+            }
+            setIsCreateOpen(false);
+            setNotice("Turno agendado correctamente sin solapamientos.");
+            setSelectedDate(newApp.date);
+            await loadData(currentUser, newApp.date, viewMode);
+        } catch {
+            setFormError("Error de conexión.");
         } finally {
             setSubmitting(false);
         }
     };
 
-    // Filter appointments
-    const filteredAppointments = appointments.filter(a => {
+    const handleRescheduleSubmit = async (e) => {
+        e.preventDefault();
+        if (!rescheduleTarget) return;
+        setFormError("");
+        try {
+            setSubmitting(true);
+            const res = await fetch("/api/vitacore/appointments", {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    userId: tenantId,
+                    appointmentId: rescheduleTarget.id,
+                    action: "reschedule",
+                    reason: rescheduleForm.reason || "Reprogramación de turno",
+                    updatedData: {
+                        date: rescheduleForm.date,
+                        time: rescheduleForm.time,
+                        durationMinutes: Number(rescheduleForm.durationMinutes) || 30
+                    }
+                })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                setFormError(data.error || "No se pudo reprogramar el turno.");
+                return;
+            }
+            setRescheduleTarget(null);
+            setNotice("Turno reprogramado conservando historial completo.");
+            await loadData(currentUser, selectedDate, viewMode);
+        } catch {
+            setFormError("Error de conexión.");
+        } finally {
+            setSubmitting(false);
+        }
+    };
+
+    const handleRecordReminderLink = async ({ appointmentData }) => {
+        if (!appointmentData?.id || !tenantId) return;
+        try {
+            const res = await fetch("/api/vitacore/appointments", {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    userId: tenantId,
+                    appointmentId: appointmentData.id,
+                    action: "record_reminder_link"
+                })
+            });
+            const data = await res.json();
+            if (res.ok && data.notice) {
+                setNotice(data.notice);
+                await loadData(currentUser, selectedDate, viewMode);
+            }
+        } catch {
+            // ignore
+        }
+    };
+
+    const filtered = appointments.filter(a => {
         if (selectedProfessional && a.professionalId !== selectedProfessional) return false;
         if (statusFilter !== "all" && a.status !== statusFilter) return false;
         return true;
     });
 
-    // Counts
-    const countTotal = filteredAppointments.length;
-    const countEspera = filteredAppointments.filter(a => a.status === 'en_espera').length;
-    const countConfirmados = filteredAppointments.filter(a => a.status === 'confirmado').length;
-    const countAtendidos = filteredAppointments.filter(a => a.status === 'atendido').length;
-    const countCancelados = filteredAppointments.filter(a => a.status === 'cancelado').length;
-
-    // Send WhatsApp Recordatorio
-    const handleSendWhatsApp = (appointment) => {
-        if (!appointment.patientPhone) {
-            alert("El paciente no tiene un número de teléfono cargado.");
-            return;
-        }
-        const phoneClean = appointment.patientPhone.replace(/\D/g, '');
-        const text = `Hola ${appointment.patientName}, te recordamos tu turno médico para el día ${appointment.date.split('-').reverse().join('/')} a las ${appointment.time} hs con ${appointment.professionalName}. En caso de no poder asistir, por favor infórmanos. ¡Gracias!`;
-        window.open(`https://wa.me/${phoneClean}?text=${encodeURIComponent(text)}`, '_blank');
-    };
-
-    // Helper date shift
-    const shiftDate = (days) => {
-        const d = new Date(selectedDate + 'T00:00:00');
-        d.setDate(d.getDate() + days);
-        setSelectedDate(d.toISOString().split('T')[0]);
-    };
+    const waitingQueue = filtered.filter(a => a.status === "en_espera" || a.status === "en_atencion");
+    const weekDays = viewMode === "week" ? getWeekBounds(selectedDate).days : [selectedDate];
 
     return (
-        <div className="p-6 md:p-8 max-w-7xl mx-auto space-y-6 text-slate-900 dark:text-slate-100 font-sans">
-            
-            {/* Header & Vitacore Navigation Tabs */}
+        <div className="max-w-7xl mx-auto space-y-6 text-slate-900 dark:text-slate-100">
             <VitacoreHeader
                 activeTab="turnos"
                 actionButton={
                     <button
-                        onClick={() => setIsModalOpen(true)}
-                        className="flex items-center justify-center gap-2 bg-gradient-to-r from-teal-600 to-cyan-600 hover:from-teal-700 hover:to-cyan-700 text-white font-semibold px-4 py-2.5 rounded-xl shadow-lg shadow-teal-500/10 hover:shadow-teal-500/20 hover:scale-[1.02] active:scale-[0.98] transition-all text-xs cursor-pointer"
+                        type="button"
+                        onClick={() => {
+                            setFormError("");
+                            setNewApp(prev => ({ ...prev, date: selectedDate }));
+                            setIsCreateOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-sm cursor-pointer"
                     >
                         <Plus className="h-4 w-4" />
                         <span>Agendar Turno</span>
@@ -237,450 +392,611 @@ export default function VitacoreTurnosPage() {
                 }
             />
 
-            {/* Date & Professional Bar + Metrics */}
-            <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
-                
-                {/* Control Panel / Date Picker */}
-                <div className="lg:col-span-1 bg-white dark:bg-zinc-900/50 backdrop-blur-md p-5 rounded-3xl border border-slate-200/80 dark:border-zinc-800 space-y-4 shadow-sm">
-                    <div className="flex items-center justify-between">
-                        <span className="text-xs font-black text-slate-400 uppercase tracking-wider">Fecha Seleccionada</span>
+            {error && (
+                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                    <AlertCircle className="h-4 w-4 shrink-0" />
+                    <span>{error}</span>
+                </div>
+            )}
+            {notice && (
+                <div className="p-3.5 rounded-xl bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 text-xs font-semibold text-teal-800 dark:text-teal-300 flex items-center justify-between gap-2">
+                    <span>{notice}</span>
+                    <button type="button" onClick={() => setNotice("")} className="text-teal-600 hover:text-teal-800"><X className="h-3.5 w-3.5" /></button>
+                </div>
+            )}
+
+            {/* Controls Bar */}
+            <div className="bg-white dark:bg-slate-900/60 p-4 rounded-2xl border border-slate-200/80 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex items-center gap-2 flex-wrap">
+                    <div className="inline-flex p-1 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-bold">
                         <button
-                            onClick={() => setSelectedDate(new Date().toISOString().split('T')[0])}
-                            className="text-[11px] font-bold text-teal-600 dark:text-teal-400 hover:underline"
+                            type="button"
+                            onClick={() => setViewMode("day")}
+                            className={`px-3 py-1 rounded-lg ${viewMode === "day" ? "bg-white dark:bg-slate-800 text-teal-600 shadow-sm" : "text-slate-500"}`}
                         >
-                            Hoy
+                            Vista Diaria
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setViewMode("week")}
+                            className={`px-3 py-1 rounded-lg ${viewMode === "week" ? "bg-white dark:bg-slate-800 text-teal-600 shadow-sm" : "text-slate-500"}`}
+                        >
+                            Vista Semanal
                         </button>
                     </div>
 
-                    <div className="flex items-center justify-between gap-2">
-                        <button onClick={() => shiftDate(-1)} className="p-2 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded-xl border border-slate-200 dark:border-zinc-800 text-slate-500">
+                    <div className="flex items-center gap-1">
+                        <button type="button" onClick={() => shiftDate(viewMode === "week" ? -7 : -1)} className="p-2 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800">
                             <ChevronLeft className="h-4 w-4" />
                         </button>
                         <input
                             type="date"
                             value={selectedDate}
                             onChange={(e) => setSelectedDate(e.target.value)}
-                            className="w-full px-3 py-2 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-bold text-center"
+                            className="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-bold"
                         />
-                        <button onClick={() => shiftDate(1)} className="p-2 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded-xl border border-slate-200 dark:border-zinc-800 text-slate-500">
+                        <button type="button" onClick={() => shiftDate(viewMode === "week" ? 7 : 1)} className="p-2 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800">
                             <ChevronRight className="h-4 w-4" />
                         </button>
-                    </div>
-
-                    {/* Professional Filter */}
-                    {professionals.length > 0 && (
-                        <div className="space-y-1 pt-2">
-                            <label className="text-xs font-bold text-slate-400 uppercase">Filtrar por Profesional</label>
-                            <select
-                                value={selectedProfessional}
-                                onChange={(e) => setSelectedProfessional(e.target.value)}
-                                className="w-full px-3 py-2 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-bold"
-                            >
-                                <option value="">-- Todos los Médicos --</option>
-                                {professionals.map(p => (
-                                    <option key={p.id} value={p.id}>{p.nombre} ({p.specialty || 'Especialista'})</option>
-                                ))}
-                            </select>
-                        </div>
-                    )}
-
-                    <button
-                        onClick={() => setIsModalOpen(true)}
-                        className="w-full py-3 bg-gradient-to-r from-teal-600 to-cyan-600 hover:from-teal-700 hover:to-cyan-700 text-white font-extrabold rounded-2xl text-xs shadow-md shadow-teal-500/20 flex items-center justify-center gap-2 cursor-pointer transition-all hover:scale-[1.02]"
-                    >
-                        <Plus className="h-4 w-4" />
-                        <span>Nuevo Turno Médico</span>
-                    </button>
-                </div>
-
-                {/* Metrics Cards */}
-                <div className="lg:col-span-3 grid grid-cols-2 sm:grid-cols-4 gap-4">
-                    <div className="p-4 bg-white dark:bg-zinc-900/50 backdrop-blur-md rounded-2xl border border-slate-200/80 dark:border-zinc-800 shadow-sm flex flex-col justify-between">
-                        <span className="text-xs font-bold text-slate-400 uppercase">Total Agenda</span>
-                        <div className="flex items-baseline justify-between mt-2">
-                            <span className="text-2xl font-black text-slate-900 dark:text-white">{countTotal}</span>
-                            <span className="text-[10px] font-bold text-teal-600 dark:text-teal-400">Turnos</span>
-                        </div>
-                    </div>
-
-                    <div className="p-4 bg-amber-50/50 dark:bg-amber-950/20 rounded-2xl border border-amber-200/50 dark:border-amber-900/30 shadow-sm flex flex-col justify-between">
-                        <span className="text-xs font-bold text-amber-700 dark:text-amber-400 uppercase">En Sala de Espera</span>
-                        <div className="flex items-baseline justify-between mt-2">
-                            <span className="text-2xl font-black text-amber-800 dark:text-amber-300">{countEspera}</span>
-                            <span className="text-[10px] font-bold text-amber-600">Aguardando</span>
-                        </div>
-                    </div>
-
-                    <div className="p-4 bg-emerald-50/50 dark:bg-emerald-950/20 rounded-2xl border border-emerald-200/50 dark:border-emerald-900/30 shadow-sm flex flex-col justify-between">
-                        <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400 uppercase">Atendidos</span>
-                        <div className="flex items-baseline justify-between mt-2">
-                            <span className="text-2xl font-black text-emerald-800 dark:text-emerald-300">{countAtendidos}</span>
-                            <span className="text-[10px] font-bold text-emerald-600">Finalizados</span>
-                        </div>
-                    </div>
-
-                    <div className="p-4 bg-blue-50/50 dark:bg-blue-950/20 rounded-2xl border border-blue-200/50 dark:border-blue-900/30 shadow-sm flex flex-col justify-between">
-                        <span className="text-xs font-bold text-blue-700 dark:text-blue-400 uppercase">Confirmados</span>
-                        <div className="flex items-baseline justify-between mt-2">
-                            <span className="text-2xl font-black text-blue-800 dark:text-blue-300">{countConfirmados}</span>
-                            <span className="text-[10px] font-bold text-blue-600">Listos</span>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            {/* Turnos Schedule Timeline List */}
-            <div className="bg-white dark:bg-zinc-900/50 backdrop-blur-md rounded-3xl border border-slate-200/80 dark:border-zinc-800 p-6 space-y-4 shadow-sm">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 dark:border-zinc-800 pb-4">
-                    <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                        <span>Turnos del Día:</span>
-                        <span className="text-teal-600 dark:text-teal-400 font-extrabold">{new Date(selectedDate + 'T00:00:00').toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' })}</span>
-                    </h3>
-
-                    {/* Filter Status Pills */}
-                    <div className="flex items-center gap-1.5 overflow-x-auto text-xs">
-                        {['all', 'reservado', 'confirmado', 'en_espera', 'atendido', 'cancelado'].map(st => (
-                            <button
-                                key={st}
-                                onClick={() => setStatusFilter(st)}
-                                className={`px-3 py-1.5 rounded-xl font-bold capitalize transition-all cursor-pointer ${
-                                    statusFilter === st 
-                                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-sm' 
-                                        : 'bg-slate-100 dark:bg-zinc-800 text-slate-500 hover:text-slate-900'
-                                }`}
-                            >
-                                {st === 'all' ? 'Todos' : st.replace('_', ' ')}
-                            </button>
-                        ))}
-                    </div>
-                </div>
-
-                {loading ? (
-                    <div className="py-16 text-center text-slate-400 text-xs font-bold flex flex-col items-center gap-2">
-                        <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-teal-500" />
-                        <span>Cargando agenda de turnos...</span>
-                    </div>
-                ) : filteredAppointments.length === 0 ? (
-                    <div className="py-16 text-center space-y-3">
-                        <CalendarIcon className="h-12 w-12 text-slate-300 dark:text-zinc-700 mx-auto" />
-                        <p className="text-sm font-bold text-slate-600 dark:text-slate-400">No hay turnos programados para los filtros seleccionados.</p>
                         <button
-                            onClick={() => setIsModalOpen(true)}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-xs shadow-md"
+                            type="button"
+                            onClick={() => setSelectedDate(new Date().toISOString().split("T")[0])}
+                            className="px-2.5 py-1.5 text-xs font-bold text-teal-600 hover:underline"
                         >
-                            <Plus className="h-4 w-4" /> Programar Primer Turno
+                            Hoy
                         </button>
                     </div>
-                ) : (
-                    <div className="space-y-3">
-                        {filteredAppointments.map(app => {
-                            const foundPatient = patients.find(p => p.id === app.patientId || p.dni === app.patientDni);
+                </div>
 
-                            return (
-                                <div
-                                    key={app.id}
-                                    className="p-4 bg-slate-50/70 dark:bg-zinc-900/80 rounded-2xl border border-slate-200/60 dark:border-zinc-800 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-sm hover:border-teal-500/40 transition-all"
-                                >
-                                    {/* Left: Time & Patient Info */}
-                                    <div className="flex items-start gap-4">
-                                        <div className="p-3 bg-teal-50 dark:bg-teal-950/40 border border-teal-200/60 dark:border-teal-900/40 rounded-2xl text-center shrink-0 min-w-[70px]">
-                                            <span className="text-xs font-black text-teal-700 dark:text-teal-300 block">{app.time} hs</span>
-                                            <span className="text-[10px] text-teal-600/80 font-bold block">{app.duration || 30} min</span>
-                                        </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                    <select
+                        value={selectedProfessional}
+                        onChange={(e) => setSelectedProfessional(e.target.value)}
+                        aria-label="Filtrar por profesional"
+                        className="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-semibold"
+                    >
+                        <option value="">Todos los profesionales</option>
+                        {professionals.filter(p => p.role !== "vitacore-receptionist").map(p => (
+                            <option key={p.id} value={p.accountId || p.id}>{p.nombre} ({p.specialty || "General"})</option>
+                        ))}
+                    </select>
 
-                                        <div className="space-y-1">
-                                            <div className="flex items-center gap-2">
-                                                <h4 className="font-extrabold text-sm text-slate-900 dark:text-white">{app.patientName}</h4>
-                                                {app.patientDni && <span className="text-xs text-slate-400 font-bold">DNI {app.patientDni}</span>}
-                                            </div>
+                    <select
+                        value={statusFilter}
+                        onChange={(e) => setStatusFilter(e.target.value)}
+                        aria-label="Filtrar por estado"
+                        className="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-semibold"
+                    >
+                        <option value="all">Todos los estados</option>
+                        {Object.entries(STATUS_META).map(([k, v]) => (
+                            <option key={k} value={k}>{v.label}</option>
+                        ))}
+                    </select>
 
-                                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
-                                                <span>🩺 {app.professionalName} ({app.professionalSpecialty || 'Médico'})</span>
-                                                <span>•</span>
-                                                <span>{app.consultationType}</span>
-                                                {app.patientObraSocial && (
-                                                    <>
-                                                        <span>•</span>
-                                                        <span className="font-bold text-blue-600 dark:text-blue-400">{app.patientObraSocial}</span>
-                                                    </>
-                                                )}
-                                            </div>
-
-                                            {app.reason && (
-                                                <p className="text-xs text-slate-400 italic">Motivo: {app.reason}</p>
-                                            )}
-                                        </div>
-                                    </div>
-
-                                    {/* Right: Status Switcher & Action Buttons */}
-                                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                                        {/* Status Selector */}
-                                        <select
-                                            value={app.status}
-                                            onChange={(e) => handleStatusChange(app.id, e.target.value)}
-                                            className={`px-3 py-1.5 rounded-xl text-xs font-black border cursor-pointer ${
-                                                app.status === 'en_espera' ? 'bg-amber-100 border-amber-300 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300' :
-                                                app.status === 'confirmado' ? 'bg-blue-100 border-blue-300 text-blue-800 dark:bg-blue-950/40 dark:text-blue-300' :
-                                                app.status === 'atendido' ? 'bg-emerald-100 border-emerald-300 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300' :
-                                                app.status === 'cancelado' ? 'bg-red-100 border-red-300 text-red-800 dark:bg-red-950/40 dark:text-red-300' :
-                                                'bg-slate-200 border-slate-300 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                                            }`}
-                                        >
-                                            <option value="reservado">Reservado</option>
-                                            <option value="confirmado">Confirmado</option>
-                                            <option value="en_espera">En Sala de Espera</option>
-                                            <option value="atendido">Atendido / Finalizado</option>
-                                            <option value="ausente">Ausente</option>
-                                            <option value="cancelado">Cancelado</option>
-                                        </select>
-
-                                        {/* Send WhatsApp button */}
-                                        <button
-                                            onClick={() => {
-                                                setSelectedAppForWhatsApp(app);
-                                                setIsWhatsAppModalOpen(true);
-                                            }}
-                                            className="p-2 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 text-emerald-600 dark:text-emerald-400 rounded-xl border border-emerald-200 dark:border-emerald-800 transition-all cursor-pointer"
-                                            title="Enviar recordatorio de turno por WhatsApp"
-                                        >
-                                            <MessageCircle className="h-4 w-4" />
-                                        </button>
-
-                                        {/* Direct to Clinical Record (Atender) */}
-                                        {foundPatient && (
-                                            <Link
-                                                href={`/dashboard/vitacore/${foundPatient.id}`}
-                                                className="flex items-center gap-1 px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-xs shadow-sm transition-all"
-                                            >
-                                                <span>Atender Ficha</span>
-                                                <ArrowRight className="h-3.5 w-3.5" />
-                                            </Link>
-                                        )}
-
-                                        {/* ARCA Invoicing button */}
-                                        <button
-                                            onClick={() => {
-                                                setSelectedPatientForInvoice(foundPatient || { name: app.patientName, dni: app.patientDni, obraSocial: app.patientObraSocial });
-                                                setInvoiceReason(`Consulta Médica - Turno ${app.time} hs (${app.professionalName})`);
-                                                setIsInvoiceModalOpen(true);
-                                            }}
-                                            className="flex items-center gap-1 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs shadow-sm transition-all cursor-pointer"
-                                            title="Facturar esta consulta con ARCA / AFIP"
-                                        >
-                                            <Receipt className="h-3.5 w-3.5" />
-                                            <span>Facturar</span>
-                                        </button>
-
-                                        <button
-                                            onClick={() => handleDeleteAppointment(app.id)}
-                                            className="p-2 bg-slate-100 dark:bg-zinc-800 hover:bg-red-50 dark:hover:bg-red-950/40 text-slate-400 hover:text-red-600 rounded-xl border border-slate-200 dark:border-zinc-800 transition-all"
-                                            title="Eliminar turno"
-                                        >
-                                            <Trash2 className="h-4 w-4" />
-                                        </button>
-                                    </div>
-                                </div>
-                            );
-                        })}
-                    </div>
-                )}
+                    <button
+                        type="button"
+                        onClick={() => loadData(currentUser, selectedDate, viewMode)}
+                        className="p-2 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        title="Refrescar agenda"
+                    >
+                        <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+                    </button>
+                </div>
             </div>
 
-            {/* MODAL: NUEVO TURNO MÉDICO */}
-            {isModalOpen && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-                    <div onClick={() => setIsModalOpen(false)} className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
-                    <div className="bg-white dark:bg-zinc-950 border border-teal-500/30 rounded-3xl w-full max-w-xl p-6 shadow-2xl relative z-10 space-y-6 overflow-hidden">
-                        <div className="flex items-center justify-between border-b border-slate-100 dark:border-zinc-800 pb-4">
-                            <div className="flex items-center gap-3">
-                                <div className="p-2.5 bg-teal-600 text-white rounded-2xl shadow-md">
-                                    <CalendarIcon className="h-6 w-6" />
-                                </div>
-                                <div>
-                                    <h3 className="text-lg font-black text-slate-900 dark:text-white">Programar Nuevo Turno Médicos</h3>
-                                    <p className="text-xs text-slate-400">Asigne cita médica para paciente registrado o ingrese los datos directos.</p>
-                                </div>
-                            </div>
-                            <button onClick={() => setIsModalOpen(false)} className="text-slate-400 hover:text-slate-600 font-bold">✕</button>
-                        </div>
-
-                        <form onSubmit={handleCreateAppointment} className="space-y-4">
-                            {/* Patient Search Autocomplete */}
-                            <div className="space-y-1 relative">
-                                <label className="text-xs font-bold text-slate-400 uppercase">Paciente *</label>
-                                <input
-                                    type="text"
-                                    required
-                                    placeholder="Buscar paciente por Nombre o DNI..."
-                                    value={newAppointment.patientName}
-                                    onChange={(e) => {
-                                        const val = e.target.value;
-                                        setNewAppointment(prev => ({ ...prev, patientName: val }));
-                                        setShowPatientDropdown(val.length >= 1);
-                                    }}
-                                    className="w-full px-3 py-2 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-bold"
-                                />
-
-                                {showPatientDropdown && patients.length > 0 && (
-                                    <div className="absolute top-full left-0 right-0 z-20 mt-1 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl shadow-xl max-h-40 overflow-y-auto">
-                                        {patients.filter(p => p.name.toLowerCase().includes(newAppointment.patientName.toLowerCase()) || p.dni.includes(newAppointment.patientName)).map(p => (
-                                            <div
-                                                key={p.id}
-                                                onClick={() => {
-                                                    setNewAppointment(prev => ({
-                                                        ...prev,
-                                                        patientId: p.id,
-                                                        patientName: p.name,
-                                                        patientDni: p.dni,
-                                                        patientPhone: p.phone || '',
-                                                        patientObraSocial: p.obraSocial || 'Particular'
-                                                    }));
-                                                    setShowPatientDropdown(false);
-                                                }}
-                                                className="p-2 hover:bg-teal-50 dark:hover:bg-teal-950/40 cursor-pointer text-xs flex justify-between items-center"
-                                            >
-                                                <span className="font-bold">{p.name} (DNI: {p.dni})</span>
-                                                <span className="text-[10px] text-teal-600 font-bold">{p.obraSocial || 'Particular'}</span>
-                                            </div>
-                                        ))}
+            {/* Active Waiting Room Banner */}
+            {waitingQueue.length > 0 && (
+                <div className="bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/50 rounded-2xl p-4 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                        <h2 className="text-xs font-extrabold uppercase tracking-wider text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                            <Clock className="h-4 w-4" />
+                            <span>Sala de Espera Activa ({waitingQueue.length})</span>
+                        </h2>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                        {waitingQueue.map(a => (
+                            <div key={a.id} className="bg-white dark:bg-slate-900 p-3 rounded-xl border border-amber-200/70 dark:border-amber-900/40 flex items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                    <div className="text-xs font-bold truncate">{a.patientName}</div>
+                                    <div className="text-[11px] text-slate-500">
+                                        {a.time} · {a.status === "en_atencion" ? "En atención" : `Esperando ${a.waitMinutes ?? 0} min`}
                                     </div>
+                                </div>
+                                {canClinical && a.patientId && (
+                                    <button
+                                        type="button"
+                                        onClick={() => handleStatusChange(a, "en_atencion", true)}
+                                        className="px-2.5 py-1 rounded-lg bg-teal-600 text-white text-[11px] font-bold shrink-0"
+                                    >
+                                        {a.status === "en_atencion" ? "Ficha" : "Llamar"}
+                                    </button>
                                 )}
                             </div>
-
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                <div className="space-y-1">
-                                    <label className="text-xs font-bold text-slate-400 uppercase">Teléfono / WhatsApp</label>
-                                    <input
-                                        type="tel"
-                                        placeholder="Ej: +5491122334455"
-                                        value={newAppointment.patientPhone}
-                                        onChange={(e) => setNewAppointment(prev => ({ ...prev, patientPhone: e.target.value }))}
-                                        className="w-full px-3 py-2 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-semibold"
-                                    />
-                                </div>
-                                <div className="space-y-1">
-                                    <label className="text-xs font-bold text-slate-400 uppercase">Cobertura / Obra Social</label>
-                                    <input
-                                        type="text"
-                                        placeholder="Ej: OSDE, Swiss Medical, Particular"
-                                        value={newAppointment.patientObraSocial}
-                                        onChange={(e) => setNewAppointment(prev => ({ ...prev, patientObraSocial: e.target.value }))}
-                                        className="w-full px-3 py-2 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-semibold"
-                                    />
-                                </div>
-                            </div>
-
-                            {/* Professional Selector */}
-                            {professionals.length > 0 && (
-                                <div className="space-y-1">
-                                    <label className="text-xs font-bold text-slate-400 uppercase">Profesional Asignado *</label>
-                                    <select
-                                        value={newAppointment.professionalId}
-                                        onChange={(e) => setNewAppointment(prev => ({ ...prev, professionalId: e.target.value }))}
-                                        className="w-full px-3 py-2 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-bold"
-                                    >
-                                        <option value="">-- {currentUser?.nombre} (Director Clínico) --</option>
-                                        {professionals.map(p => (
-                                            <option key={p.id} value={p.id}>{p.nombre} ({p.specialty || 'Médico'})</option>
-                                        ))}
-                                    </select>
-                                </div>
-                            )}
-
-                            {/* Date & Time */}
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                <div className="space-y-1">
-                                    <label className="text-xs font-bold text-slate-400 uppercase">Fecha *</label>
-                                    <input
-                                        type="date"
-                                        required
-                                        value={newAppointment.date}
-                                        onChange={(e) => setNewAppointment(prev => ({ ...prev, date: e.target.value }))}
-                                        className="w-full px-3 py-2 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-bold"
-                                    />
-                                </div>
-                                <div className="space-y-1">
-                                    <label className="text-xs font-bold text-slate-400 uppercase">Horario *</label>
-                                    <input
-                                        type="time"
-                                        required
-                                        value={newAppointment.time}
-                                        onChange={(e) => setNewAppointment(prev => ({ ...prev, time: e.target.value }))}
-                                        className="w-full px-3 py-2 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-bold"
-                                    />
-                                </div>
-                            </div>
-
-                            {/* Consultation Type & Reason */}
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                <div className="space-y-1">
-                                    <label className="text-xs font-bold text-slate-400 uppercase">Tipo de Cita</label>
-                                    <select
-                                        value={newAppointment.consultationType}
-                                        onChange={(e) => setNewAppointment(prev => ({ ...prev, consultationType: e.target.value }))}
-                                        className="w-full px-3 py-2 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-semibold"
-                                    >
-                                        <option value="Consulta General">Consulta General</option>
-                                        <option value="Primera Vez">Primera Vez</option>
-                                        <option value="Control de Rutina">Control de Rutina</option>
-                                        <option value="Urgencia / Demanda Espontánea">Urgencia / Demanda Espontánea</option>
-                                        <option value="Receta / Estudio">Receta / Estudio</option>
-                                    </select>
-                                </div>
-                                <div className="space-y-1">
-                                    <label className="text-xs font-bold text-slate-400 uppercase">Motivo / Observación</label>
-                                    <input
-                                        type="text"
-                                        placeholder="Ej: Dolor lumbar, Chequeo..."
-                                        value={newAppointment.reason}
-                                        onChange={(e) => setNewAppointment(prev => ({ ...prev, reason: e.target.value }))}
-                                        className="w-full px-3 py-2 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-semibold"
-                                    />
-                                </div>
-                            </div>
-
-                            <div className="flex justify-end gap-3 pt-4 border-t border-slate-100 dark:border-zinc-800">
-                                <button
-                                    type="button"
-                                    onClick={() => setIsModalOpen(false)}
-                                    className="px-4 py-2 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-bold text-slate-500"
-                                >
-                                    Cancelar
-                                </button>
-                                <button
-                                    type="submit"
-                                    disabled={submitting}
-                                    className="px-5 py-2 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-xs shadow-md cursor-pointer disabled:opacity-50"
-                                >
-                                    {submitting ? "Guardando..." : "Confirmar y Guardar Turno"}
-                                </button>
-                            </div>
-                        </form>
+                        ))}
                     </div>
                 </div>
             )}
 
-            {/* Modal: FACTURACIÓN ELECTRÓNICA ARCA */}
-            <MedicalInvoiceModal
-                isOpen={isInvoiceModalOpen}
-                onClose={() => setIsInvoiceModalOpen(false)}
-                patient={selectedPatientForInvoice}
-                currentUser={currentUser}
-                consultationReason={invoiceReason}
-                onSuccess={(result) => {
-                    alert(`¡Factura de consulta médica autorizada por ARCA! CAE: ${result.cae}`);
-                }}
-            />
+            {/* Schedule View (Daily List or Weekly Columns) */}
+            {viewMode === "week" ? (
+                <div className="grid grid-cols-1 md:grid-cols-7 gap-3">
+                    {weekDays.map(dayStr => {
+                        const dayApps = filtered.filter(a => a.date === dayStr);
+                        return (
+                            <div key={dayStr} className="bg-white dark:bg-slate-900/60 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-3 space-y-2">
+                                <button
+                                    type="button"
+                                    onClick={() => { setSelectedDate(dayStr); setViewMode("day"); }}
+                                    className="w-full text-left pb-2 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between"
+                                >
+                                    <span className="text-xs font-extrabold">{dayStr.slice(5)}</span>
+                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800">{dayApps.length}</span>
+                                </button>
+                                <div className="space-y-1.5">
+                                    {dayApps.length === 0 ? (
+                                        <p className="text-[11px] text-slate-400 py-3 text-center">Libre</p>
+                                    ) : (
+                                        dayApps.map(app => (
+                                            <div key={app.id} className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200/60 dark:border-slate-800 space-y-1">
+                                                <div className="flex items-center justify-between text-[11px]">
+                                                    <span className="font-mono font-bold">{app.time}</span>
+                                                    <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${STATUS_META[app.status]?.cls || ""}`}>
+                                                        {STATUS_META[app.status]?.label || app.status}
+                                                    </span>
+                                                </div>
+                                                <div className="text-xs font-bold truncate">{app.patientName}</div>
+                                                <div className="text-[10px] text-slate-500 truncate">{app.professionalName}</div>
+                                            </div>
+                                        ))
+                                    )}
+                                </div>
+                            </div>
+                        );
+                    })}
+                </div>
+            ) : (
+                <div className="bg-white dark:bg-slate-900/60 rounded-2xl border border-slate-200/80 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+                    {loading ? (
+                        <div className="py-16 text-center text-xs text-slate-400">Cargando turnos...</div>
+                    ) : filtered.length === 0 ? (
+                        <div className="py-16 text-center space-y-2">
+                            <Calendar className="h-8 w-8 text-slate-300 mx-auto" />
+                            <p className="text-sm font-bold text-slate-600 dark:text-slate-300">No hay turnos registrados para {selectedDate}</p>
+                            <button
+                                type="button"
+                                onClick={() => setIsCreateOpen(true)}
+                                className="text-xs font-bold text-teal-600 hover:underline"
+                            >
+                                + Agendar un turno en esta fecha
+                            </button>
+                        </div>
+                    ) : (
+                        filtered.map(app => {
+                            const badge = STATUS_META[app.status] || STATUS_META.reservado;
+                            const rem = REMINDER_BADGE[app.reminderStatus || "sin_enviar"] || REMINDER_BADGE.sin_enviar;
+                            return (
+                                <div key={app.id} className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                                    <div className="flex items-start gap-3.5 min-w-0">
+                                        <div className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-center shrink-0">
+                                            <div className="text-sm font-black font-mono">{app.time}</div>
+                                            <div className="text-[10px] text-slate-500">{app.durationMinutes || 30} min</div>
+                                        </div>
+                                        <div className="min-w-0 space-y-1">
+                                            <div className="flex items-center gap-2 flex-wrap">
+                                                <span className="text-sm font-extrabold">{app.patientName}</span>
+                                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${badge.cls}`}>{badge.label}</span>
+                                                {app.rescheduleHistory?.length > 0 && (
+                                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300">
+                                                        Reprogramado ({app.rescheduleHistory.length})
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <div className="text-xs text-slate-500">
+                                                {app.serviceName || app.consultationType || "Consulta"} · {app.professionalName || "Profesional"}
+                                                {app.locationName ? ` · ${app.locationName}` : ""}
+                                                {app.resourceName ? ` · Recurso: ${app.resourceName}` : ""}
+                                            </div>
+                                            <div className={`text-[11px] font-medium ${rem.cls}`}>
+                                                Recordatorio: {rem.label}
+                                            </div>
+                                        </div>
+                                    </div>
 
-            {/* Modal: NOTIFICACIONES DE WHATSAPP INSTITUCIONAL */}
+                                    <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                                        {app.status === "reservado" && (
+                                            <button type="button" onClick={() => handleStatusChange(app, "confirmado")} className="px-2.5 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-[11px] font-bold">
+                                                Confirmar
+                                            </button>
+                                        )}
+                                        {(app.status === "reservado" || app.status === "confirmado") && (
+                                            <button type="button" onClick={() => handleStatusChange(app, "en_espera")} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[11px] font-bold">
+                                                <UserCheck className="h-3.5 w-3.5" />
+                                                <span>En espera</span>
+                                            </button>
+                                        )}
+                                        {canClinical && ["en_espera", "en_atencion"].includes(app.status) && app.patientId && (
+                                            <button type="button" onClick={() => handleStatusChange(app, "en_atencion", true)} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-600 text-white text-[11px] font-bold">
+                                                <Stethoscope className="h-3.5 w-3.5" />
+                                                <span>Atender</span>
+                                            </button>
+                                        )}
+                                        {app.status === "en_atencion" && (
+                                            <button type="button" onClick={() => handleStatusChange(app, "atendido")} className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-bold">
+                                                Finalizar
+                                            </button>
+                                        )}
+                                        {canBilling && app.patientId && ["en_atencion", "atendido"].includes(app.status) && (
+                                            <Link href={`/dashboard/vitacore/administracion?patientId=${encodeURIComponent(app.patientId)}&appointmentId=${encodeURIComponent(app.id)}`} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-[11px] font-bold">
+                                                <Receipt className="h-3.5 w-3.5" />
+                                                <span>Cobrar</span>
+                                            </Link>
+                                        )}
+                                        {!["atendido", "cancelado"].includes(app.status) && (
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setWhatsAppTarget(app)}
+                                                    className="p-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
+                                                    title="Generar enlace de recordatorio por WhatsApp"
+                                                >
+                                                    <MessageCircle className="h-3.5 w-3.5" />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setFormError("");
+                                                        setRescheduleTarget(app);
+                                                        setRescheduleForm({
+                                                            date: app.date,
+                                                            time: app.time,
+                                                            durationMinutes: app.durationMinutes || 30,
+                                                            reason: ""
+                                                        });
+                                                    }}
+                                                    className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                                    title="Reprogramar turno"
+                                                >
+                                                    <CalendarClock className="h-3.5 w-3.5" />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleStatusChange(app, "ausente")}
+                                                    className="px-2 py-1 rounded-lg text-[11px] font-bold text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                                                >
+                                                    Ausente
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleStatusChange(app, "cancelado")}
+                                                    className="px-2 py-1 rounded-lg text-[11px] font-bold text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                                >
+                                                    Cancelar
+                                                </button>
+                                            </>
+                                        )}
+                                        <button
+                                            type="button"
+                                            onClick={() => setHistoryTarget(app)}
+                                            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-white"
+                                            title="Ver trazabilidad de estados y reprogramaciones"
+                                        >
+                                            <History className="h-3.5 w-3.5" />
+                                        </button>
+                                    </div>
+                                </div>
+                            );
+                        })
+                    )}
+                </div>
+            )}
+
+            {/* Create Appointment Modal */}
+            {isCreateOpen && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+                    <div onClick={() => setIsCreateOpen(false)} className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
+                    <form onSubmit={handleCreate} className="relative z-10 w-full max-w-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto text-xs">
+                        <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+                            <h3 className="text-base font-extrabold">Agendar Nuevo Turno</h3>
+                            <button type="button" onClick={() => setIsCreateOpen(false)}><X className="h-4 w-4" /></button>
+                        </div>
+
+                        {formError && (
+                            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-semibold">
+                                {formError}
+                            </div>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div className="sm:col-span-2 space-y-1">
+                                <label className="font-bold text-slate-500 uppercase">Paciente registrado</label>
+                                <select
+                                    value={newApp.patientId}
+                                    onChange={(e) => {
+                                        const found = patients.find(p => p.id === e.target.value);
+                                        setNewApp(prev => ({
+                                            ...prev,
+                                            patientId: e.target.value,
+                                            patientName: found ? found.name : prev.patientName,
+                                            patientPhone: found ? (found.phone || "") : prev.patientPhone
+                                        }));
+                                    }}
+                                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                                >
+                                    <option value="">-- Seleccionar paciente o ingresar manualmente --</option>
+                                    {patients.map(p => (
+                                        <option key={p.id} value={p.id}>{p.name} (DNI {p.dni})</option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            <div className="space-y-1">
+                                <label className="font-bold text-slate-500 uppercase">Nombre del paciente *</label>
+                                <input
+                                    type="text"
+                                    required
+                                    value={newApp.patientName}
+                                    onChange={(e) => setNewApp(prev => ({ ...prev, patientName: e.target.value }))}
+                                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                                />
+                            </div>
+                            <div className="space-y-1">
+                                <label className="font-bold text-slate-500 uppercase">Teléfono</label>
+                                <input
+                                    type="text"
+                                    value={newApp.patientPhone}
+                                    onChange={(e) => setNewApp(prev => ({ ...prev, patientPhone: e.target.value }))}
+                                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                                />
+                            </div>
+
+                            <div className="space-y-1">
+                                <label className="font-bold text-slate-500 uppercase">Profesional</label>
+                                <select
+                                    value={newApp.professionalId}
+                                    onChange={(e) => setNewApp(prev => ({ ...prev, professionalId: e.target.value }))}
+                                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                                >
+                                    <option value="">Director Clínico / Sin asignar</option>
+                                    {professionals.filter(p => p.role !== "vitacore-receptionist").map(p => (
+                                        <option key={p.id} value={p.accountId || p.id}>{p.nombre} ({p.specialty || "General"})</option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            <div className="space-y-1">
+                                <label className="font-bold text-slate-500 uppercase">Prestación / Servicio</label>
+                                <select
+                                    value={newApp.serviceId}
+                                    onChange={(e) => {
+                                        const svc = services.find(s => s.id === e.target.value);
+                                        setNewApp(prev => ({
+                                            ...prev,
+                                            serviceId: e.target.value,
+                                            durationMinutes: svc ? svc.durationMinutes : prev.durationMinutes
+                                        }));
+                                    }}
+                                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                                >
+                                    <option value="">Consulta General (30 min)</option>
+                                    {services.filter(s => s.active !== false).map(s => (
+                                        <option key={s.id} value={s.id}>{s.name} ({s.durationMinutes} min · ${s.basePrice})</option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            <div className="space-y-1">
+                                <label className="font-bold text-slate-500 uppercase">Fecha *</label>
+                                <input
+                                    type="date"
+                                    required
+                                    value={newApp.date}
+                                    onChange={(e) => setNewApp(prev => ({ ...prev, date: e.target.value }))}
+                                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                                />
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                                <div className="space-y-1">
+                                    <label className="font-bold text-slate-500 uppercase">Hora *</label>
+                                    <input
+                                        type="time"
+                                        required
+                                        value={newApp.time}
+                                        onChange={(e) => setNewApp(prev => ({ ...prev, time: e.target.value }))}
+                                        className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                                    />
+                                </div>
+                                <div className="space-y-1">
+                                    <label className="font-bold text-slate-500 uppercase">Duración (min)</label>
+                                    <input
+                                        type="number"
+                                        min={10}
+                                        max={240}
+                                        step={5}
+                                        value={newApp.durationMinutes}
+                                        onChange={(e) => setNewApp(prev => ({ ...prev, durationMinutes: Number(e.target.value) || 30 }))}
+                                        className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                                    />
+                                </div>
+                            </div>
+
+                            {(clinicConfig?.locations?.length > 0 || clinicConfig?.resources?.length > 0) && (
+                                <>
+                                    <div className="space-y-1">
+                                        <label className="font-bold text-slate-500 uppercase">Sede</label>
+                                        <select
+                                            value={newApp.locationId}
+                                            onChange={(e) => setNewApp(prev => ({ ...prev, locationId: e.target.value }))}
+                                            className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                                        >
+                                            {(clinicConfig?.locations || [{ id: "sede_principal", name: "Sede Principal" }]).map(l => (
+                                                <option key={l.id} value={l.id}>{l.name}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                    <div className="space-y-1">
+                                        <label className="font-bold text-slate-500 uppercase">Consultorio / Recurso compartido</label>
+                                        <select
+                                            value={newApp.resourceId}
+                                            onChange={(e) => setNewApp(prev => ({ ...prev, resourceId: e.target.value }))}
+                                            className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                                        >
+                                            <option value="">Sin recurso específico</option>
+                                            {(clinicConfig?.resources || []).map(r => (
+                                                <option key={r.id} value={r.id}>{r.name}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                </>
+                            )}
+                        </div>
+
+                        {/* Live Availability Picker */}
+                        <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+                            <div className="flex items-center justify-between">
+                                <span className="font-bold text-slate-500 uppercase text-[11px]">Horarios disponibles ({newApp.date})</span>
+                                {loadingSlots && <span className="text-[11px] text-teal-600">Calculando...</span>}
+                            </div>
+                            {availability?.reason ? (
+                                <p className="text-rose-600 font-semibold">{availability.reason}</p>
+                            ) : (
+                                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                                    {(availability?.slots || []).map(slot => (
+                                        <button
+                                            key={slot.time}
+                                            type="button"
+                                            disabled={slot.status !== "available"}
+                                            onClick={() => setNewApp(prev => ({ ...prev, time: slot.time }))}
+                                            className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border ${
+                                                slot.status !== "available"
+                                                    ? "bg-slate-100 dark:bg-slate-800 text-slate-400 border-transparent line-through cursor-not-allowed"
+                                                    : newApp.time === slot.time
+                                                        ? "bg-teal-600 text-white border-teal-600"
+                                                        : "bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-700 hover:border-teal-500"
+                                            }`}
+                                            title={slot.blockReason || "Disponible"}
+                                        >
+                                            {slot.time}
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+
+                        <div className="space-y-1">
+                            <label className="font-bold text-slate-500 uppercase">Motivo / Notas de recepción</label>
+                            <input
+                                type="text"
+                                value={newApp.reason}
+                                onChange={(e) => setNewApp(prev => ({ ...prev, reason: e.target.value }))}
+                                placeholder="Ej. Control periódico, primera consulta..."
+                                className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                            />
+                        </div>
+
+                        <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                            <button type="button" onClick={() => setIsCreateOpen(false)} className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 font-bold">
+                                Cancelar
+                            </button>
+                            <button type="submit" disabled={submitting} className="px-5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold disabled:opacity-50">
+                                {submitting ? "Guardando..." : "Confirmar Turno"}
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            )}
+
+            {/* Reschedule Modal */}
+            {rescheduleTarget && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+                    <div onClick={() => setRescheduleTarget(null)} className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
+                    <form onSubmit={handleRescheduleSubmit} className="relative z-10 w-full max-w-md bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-2xl space-y-4 text-xs">
+                        <div className="flex items-center justify-between">
+                            <h3 className="text-sm font-extrabold">Reprogramar Turno — {rescheduleTarget.patientName}</h3>
+                            <button type="button" onClick={() => setRescheduleTarget(null)}><X className="h-4 w-4" /></button>
+                        </div>
+                        {formError && <div className="p-2.5 rounded-xl bg-rose-50 text-rose-700 font-semibold">{formError}</div>}
+                        <div className="grid grid-cols-2 gap-3">
+                            <div>
+                                <label className="font-bold text-slate-500 uppercase block mb-1">Nueva Fecha</label>
+                                <input type="date" required value={rescheduleForm.date} onChange={(e) => setRescheduleForm(p => ({ ...p, date: e.target.value }))} className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800" />
+                            </div>
+                            <div>
+                                <label className="font-bold text-slate-500 uppercase block mb-1">Nueva Hora</label>
+                                <input type="time" required value={rescheduleForm.time} onChange={(e) => setRescheduleForm(p => ({ ...p, time: e.target.value }))} className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800" />
+                            </div>
+                        </div>
+                        <div>
+                            <label className="font-bold text-slate-500 uppercase block mb-1">Motivo de reprogramación</label>
+                            <input type="text" value={rescheduleForm.reason} onChange={(e) => setRescheduleForm(p => ({ ...p, reason: e.target.value }))} placeholder="Ej. Solicitud del paciente" className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800" />
+                        </div>
+                        <div className="flex justify-end gap-2">
+                            <button type="button" onClick={() => setRescheduleTarget(null)} className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 font-bold">Cancelar</button>
+                            <button type="submit" disabled={submitting} className="px-4 py-2 rounded-xl bg-teal-600 text-white font-bold">Guardar cambio</button>
+                        </div>
+                    </form>
+                </div>
+            )}
+
+            {/* Status & Reschedule Audit History Modal */}
+            {historyTarget && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+                    <div onClick={() => setHistoryTarget(null)} className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
+                    <div className="relative z-10 w-full max-w-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-2xl space-y-4 text-xs max-h-[85vh] overflow-y-auto">
+                        <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+                            <h3 className="text-sm font-extrabold">Trazabilidad del Turno — {historyTarget.patientName}</h3>
+                            <button type="button" onClick={() => setHistoryTarget(null)}><X className="h-4 w-4" /></button>
+                        </div>
+                        <div className="space-y-2">
+                            <h4 className="font-bold text-slate-500 uppercase text-[11px]">Historial de Estados</h4>
+                            {(historyTarget.statusHistory || []).length === 0 ? (
+                                <p className="text-slate-400">Sin cambios registrados.</p>
+                            ) : (
+                                (historyTarget.statusHistory || []).map((ev, i) => (
+                                    <div key={i} className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 flex justify-between gap-2">
+                                        <div>
+                                            <span className="font-bold">{ev.from || "inicio"} → {ev.to}</span>
+                                            {ev.reason && <div className="text-[11px] text-slate-500">{ev.reason}</div>}
+                                        </div>
+                                        <div className="text-right text-[11px] text-slate-500 shrink-0">
+                                            <div className="font-semibold">{ev.actorName || ev.actorId}</div>
+                                            <div>{new Date(ev.changedAt).toLocaleString("es-AR")}</div>
+                                        </div>
+                                    </div>
+                                ))
+                            )}
+                        </div>
+                        {(historyTarget.rescheduleHistory || []).length > 0 && (
+                            <div className="space-y-2">
+                                <h4 className="font-bold text-slate-500 uppercase text-[11px]">Reprogramaciones</h4>
+                                {historyTarget.rescheduleHistory.map((r, i) => (
+                                    <div key={i} className="p-2.5 rounded-xl bg-indigo-50/50 dark:bg-indigo-950/20 border border-indigo-200/70 dark:border-indigo-900/40">
+                                        <div className="font-bold">{r.fromDate} {r.fromTime} → {r.toDate} {r.toTime}</div>
+                                        <div className="text-[11px] text-slate-500">{r.reason} · {r.actorName} ({new Date(r.rescheduledAt).toLocaleString("es-AR")})</div>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                </div>
+            )}
+
             <WhatsAppModal
-                isOpen={isWhatsAppModalOpen}
-                onClose={() => setIsWhatsAppModalOpen(false)}
-                patientName={selectedAppForWhatsApp?.patientName}
-                patientPhone={selectedAppForWhatsApp?.patientPhone}
-                appointmentData={selectedAppForWhatsApp}
+                isOpen={Boolean(whatsAppTarget)}
+                onClose={() => setWhatsAppTarget(null)}
+                patientName={whatsAppTarget?.patientName || ""}
+                patientPhone={whatsAppTarget?.patientPhone || ""}
+                appointmentData={whatsAppTarget}
                 currentUser={currentUser}
+                onLinkOpened={handleRecordReminderLink}
             />
         </div>
+    );
+}
+
+export default function VitacoreTurnosPage() {
+    return (
+        <Suspense fallback={<div className="p-8 text-center text-xs text-slate-400">Cargando agenda...</div>}>
+            <VitacoreTurnosContent />
+        </Suspense>
     );
 }

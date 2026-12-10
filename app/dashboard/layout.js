@@ -42,7 +42,7 @@ export default function DashboardLayout({ children }) {
             const user = JSON.parse(userStr);
             setCurrentUser(user);
             
-            const targetUserId = (user.role === 'vitacore-professional' || user.role === 'vitacore-receptionist') ? user.parentId : user.id;
+            const targetUserId = (user.role === 'vitacore-professional' || user.role === 'vitacore-receptionist' || user.role === 'vitacore-admin') ? user.parentId : user.id;
             fetch(`/api/user/config?userId=${targetUserId}`)
                 .then(res => res.json())
                 .then(data => {
@@ -84,10 +84,10 @@ export default function DashboardLayout({ children }) {
     }, [theme]);
 
     useEffect(() => {
-        if (!loading && currentUser && (currentUser.role === 'cliente' || currentUser.role === 'vitacore-professional' || currentUser.role === 'vitacore-receptionist') && userConfig) {
+        if (!loading && currentUser && (currentUser.role === 'cliente' || currentUser.role === 'vitacore-professional' || currentUser.role === 'vitacore-receptionist' || currentUser.role === 'vitacore-admin') && userConfig) {
             const features = userConfig.features || {};
             const path = pathname;
-            if (currentUser.role === 'vitacore-professional' || currentUser.role === 'vitacore-receptionist') {
+            if (currentUser.role === 'vitacore-professional' || currentUser.role === 'vitacore-receptionist' || currentUser.role === 'vitacore-admin') {
                 if (!path.startsWith('/dashboard/vitacore')) {
                     router.push('/dashboard/vitacore');
                 }
@@ -127,7 +127,7 @@ export default function DashboardLayout({ children }) {
         const role = currentUser.role;
         const features = userConfig?.features || {};
 
-        if (role === 'vitacore-professional' || role === 'vitacore-receptionist') {
+        if (role === 'vitacore-professional' || role === 'vitacore-receptionist' || role === 'vitacore-admin') {
             return [
                 { 
                     name: "Vitacore Medical", 
@@ -162,7 +162,7 @@ export default function DashboardLayout({ children }) {
             });
         }
 
-        if (role === 'owner' || features.moduloVitacore || features.moduloVitacore === undefined) {
+        if (role !== 'owner' && (features.moduloVitacore || features.moduloVitacore === undefined)) {
             items.push({ 
                 name: "Vitacore", 
                 icon: <HeartPulse className="h-5 w-5" />, 
@@ -222,10 +222,11 @@ export default function DashboardLayout({ children }) {
 
     const getRoleBadge = (role) => {
         switch (role) {
-            case 'owner': return 'Dueño (Admin)';
+            case 'owner': return 'Dueño (Comercial)';
             case 'cliente': return 'Cliente';
-            case 'vitacore-professional': return 'Médico';
+            case 'vitacore-professional': return 'Profesional Clínico';
             case 'vitacore-receptionist': return 'Recepción';
+            case 'vitacore-admin': return 'Administración';
             case 'no-cliente': return 'No Cliente';
             default: return 'Usuario';
         }

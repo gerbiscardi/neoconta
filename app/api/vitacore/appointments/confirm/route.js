@@ -320,9 +320,25 @@ export async function POST(request) {
             where: { id: String(appointmentId), userId: tenantId }
         });
         if (prismaApp) {
+            let hist = [];
+            try { hist = prismaApp.statusHistoryJson ? JSON.parse(prismaApp.statusHistoryJson) : []; } catch { hist = []; }
+            hist.push({
+                from: prismaApp.status,
+                to: newStatus,
+                changedAt: new Date().toISOString(),
+                actorId: 'patient_public_link',
+                actorName: 'Paciente (enlace firmado)',
+                actorRole: 'patient',
+                reason: action === 'confirm' ? 'Confirmación por enlace firmado' : 'Cancelación por enlace firmado'
+            });
             const updated = await prisma.appointment.update({
                 where: { id: prismaApp.id },
-                data: { status: newStatus }
+                data: {
+                    status: newStatus,
+                    reminderStatus: action === 'confirm' ? 'confirmado_paciente' : prismaApp.reminderStatus,
+                    statusHistoryJson: JSON.stringify(hist),
+                    ...(action === 'cancel' ? { cancelledAt: new Date(), cancelledReason: 'Cancelado por el paciente desde enlace firmado' } : {})
+                }
             });
             return NextResponse.json({
                 success: true,

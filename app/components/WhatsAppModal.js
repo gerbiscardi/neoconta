@@ -10,7 +10,8 @@ export default function WhatsAppModal({
     appointmentData = null,
     prescriptionData = null,
     orderData = null,
-    currentUser = null
+    currentUser = null,
+    onLinkOpened = null
 }) {
     const [templateType, setTemplateType] = useState(
         appointmentData ? "turno" : prescriptionData ? "receta" : orderData ? "orden" : "personalizado"
@@ -208,6 +209,11 @@ export default function WhatsAppModal({
                     <span className="font-extrabold text-slate-900 dark:text-white">{patientPhone || 'S/D (Se solicitará al abrir WhatsApp)'}</span>
                 </div>
 
+                {/* Honest delivery notice */}
+                <div className="p-3 bg-amber-50/70 dark:bg-amber-950/20 rounded-xl border border-amber-200/70 dark:border-amber-900/40 text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
+                    <strong>Aviso de trazabilidad:</strong> Abrir WhatsApp genera un enlace manual. El sistema registra únicamente <em>«Enlace generado»</em> y <strong>no declara el mensaje como entregado</strong> hasta que el paciente responda o confirme desde el enlace firmado.
+                </div>
+
                 {/* Action Buttons */}
                 <div className="flex justify-end gap-3 pt-2">
                     <button
@@ -221,11 +227,16 @@ export default function WhatsAppModal({
                         href={whatsappUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        onClick={onClose}
+                        onClick={() => {
+                            if (typeof onLinkOpened === 'function') {
+                                onLinkOpened({ appointmentData, templateType, whatsappUrl });
+                            }
+                            onClose();
+                        }}
                         className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-xl text-xs shadow-md shadow-emerald-500/20 transition-all flex items-center gap-2 cursor-pointer"
                     >
                         <Send className="h-4 w-4" />
-                        <span>Abrir WhatsApp y Enviar</span>
+                        <span>Generar y Abrir WhatsApp</span>
                     </a>
                 </div>
             </div>
