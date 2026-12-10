@@ -438,7 +438,7 @@ export async function PUT(request) {
                         invoiceCae: vInv.cae,
                         invoiceNumber: vInv.invoiceNumber,
                         invoiceStatus: 'facturado_arca',
-                        reconciliationNote: `Verificado contra registro fiscal del tenant (${vInv.source})`,
+                        reconciliationNote: `Verificado con evidencia fiscal almacenada del tenant (${vInv.source} · ${vInv.evidenceLevel})`,
                         updatedBy: session.id
                     }
                 });
@@ -454,12 +454,13 @@ export async function PUT(request) {
                         invoiceId: vInv.invoiceId,
                         cae: vInv.cae,
                         invoiceNumber: vInv.invoiceNumber,
-                        source: vInv.source
+                        source: vInv.source,
+                        evidenceLevel: vInv.evidenceLevel
                     },
                     request
                 });
 
-                return { status: 200, payload: { success: true, verified: true, record: hydrateRecord(updated) } };
+                return { status: 200, payload: { success: true, verified: true, evidenceLevel: vInv.evidenceLevel, record: hydrateRecord(updated) } };
             }
 
             if (action === 'annul') {
