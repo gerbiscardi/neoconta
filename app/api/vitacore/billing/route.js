@@ -137,16 +137,21 @@ export async function POST(request) {
             ? (() => { try { return JSON.parse(service.coverageRulesJson); } catch { return []; } })()
             : [];
 
+        // Respect the explicitly selected coverageType (patient's obraSocial is informative only — NEVER forces 'mixto'!)
+        const requestedCoverageType = charge.coverageType || 'particular';
+        const isParticular = requestedCoverageType === 'particular';
+        const effectiveObraSocial = isParticular ? '' : String(charge.obraSocial || patient.obraSocial || '').trim();
+
         let split;
         try {
             split = calculateChargeSplit({
                 basePrice: service?.basePrice ?? charge.totalAmount ?? 0,
-                coverageType: charge.coverageType || (patient.obraSocial ? 'mixto' : 'particular'),
-                obraSocial: charge.obraSocial || patient.obraSocial || '',
+                coverageType: requestedCoverageType,
+                obraSocial: effectiveObraSocial,
                 coverageRules,
                 overrideTotalAmount: charge.totalAmount !== undefined && charge.totalAmount !== '' ? Number(charge.totalAmount) : null,
-                overrideCoverageAmount: charge.coverageAmount !== undefined && charge.coverageAmount !== '' ? Number(charge.coverageAmount) : null,
-                overridePatientCopay: charge.patientCopay !== undefined && charge.patientCopay !== '' ? Number(charge.patientCopay) : null
+                overrideCoverageAmount: !isParticular && charge.coverageAmount !== undefined && charge.coverageAmount !== '' ? Number(charge.coverageAmount) : null,
+                overridePatientCopay: !isParticular && charge.patientCopay !== undefined && charge.patientCopay !== '' ? Number(charge.patientCopay) : null
             });
         } catch (splitErr) {
             return NextResponse.json({ error: splitErr.message }, { status: 400 });
@@ -159,7 +164,7 @@ export async function POST(request) {
         // If coverage could not be determined (no rule & no explicit split), do NOT accept a blind initial payment
         if (split.coverageStatus === 'pendiente_determinar' && charge.initialPayment && Number(charge.initialPayment.amount) > 0) {
             return NextResponse.json({
-                error: 'La cobertura mixta no posee convenio configurado ni asignación explícita. Definí primero el importe de cobertura y copago antes de registrar cobros.',
+                error: 'La cobertura elegida no posee convenio configurado ni asignación explícita. Definí primero el importe de cobertura y copago (o elegí Particular) antes de registrar cobros.',
                 coverageStatus: 'pendiente_determinar'
             }, { status: 409 });
         }
@@ -199,7 +204,7 @@ export async function POST(request) {
                 date: String(charge.date || new Date().toISOString().slice(0, 10)),
                 coverageType: split.coverageType,
                 coverageStatus: split.coverageStatus,
-                obraSocial: charge.obraSocial || patient.obraSocial || null,
+                obraSocial: isParticular ? null : (effectiveObraSocial || null),
                 totalAmount: split.totalAmount,
                 coverageAmount: split.coverageAmount,
                 patientCopay: split.patientCopay,
