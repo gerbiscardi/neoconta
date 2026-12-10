@@ -2,12 +2,11 @@ import { NextResponse } from 'next/server';
 import fs from 'fs/promises';
 import path from 'path';
 import prisma from '@/lib/db';
-import { getServerSession, authorizeTenantAccess } from '@/lib/auth';
+import { getServerSession } from '@/lib/auth';
 import { getUserDataDir } from '@/lib/dataPaths';
 import { signAppointmentToken, signValidationToken } from '@/lib/publicTokens';
-
-const APPOINTMENT_STAFF_ROLES = ['cliente', 'admin', 'user', 'owner', 'vitacore-professional', 'vitacore-receptionist'];
-const CLINICAL_DOCUMENT_ROLES = ['cliente', 'admin', 'user', 'owner', 'vitacore-professional'];
+import { authorizeVitacoreAccess } from '@/lib/vitacore/permissions';
+import { logVitacoreAudit } from '@/lib/vitacore/audit';
 
 export async function POST(request) {
     try {
@@ -24,11 +23,8 @@ export async function POST(request) {
             return NextResponse.json({ error: 'Tipo de enlace inválido (appointment, prescription, order)' }, { status: 400 });
         }
 
-        const allowedRoles = normalizedType === 'appointment'
-            ? APPOINTMENT_STAFF_ROLES
-            : CLINICAL_DOCUMENT_ROLES;
-
-        const auth = authorizeTenantAccess(session, requestedUserId, { allowedRoles });
+        const capability = normalizedType === 'appointment' ? 'agenda_read' : 'clinical_read';
+        const auth = authorizeVitacoreAccess(session, requestedUserId, capability);
         if (!auth.authorized) {
             return NextResponse.json({ error: auth.error }, { status: auth.status });
         }
@@ -60,6 +56,14 @@ export async function POST(request) {
 
             const token = signAppointmentToken(tenantId, cleanId);
             const pathUrl = `/confirmar-turno/${encodeURIComponent(cleanId)}?token=${encodeURIComponent(token)}`;
+            await logVitacoreAudit({
+                tenantId,
+                session,
+                action: 'public_link.reissue',
+                entityType: 'appointment',
+                entityId: cleanId,
+                request
+            });
             return NextResponse.json({
                 success: true,
                 type: 'appointment',
@@ -69,17 +73,24 @@ export async function POST(request) {
             });
         }
 
-        const fileName = normalizedType === 'order' ? 'orders.json' : 'prescriptions.json';
-        const filePath = path.join(getUserDataDir(tenantId), 'vitacore', fileName);
-        let foundDoc = null;
-        try {
-            const raw = await fs.readFile(filePath, 'utf-8');
-            const items = JSON.parse(raw);
-            if (Array.isArray(items)) {
-                foundDoc = items.find(item => item && item.id === cleanId) || null;
+        // Primary lookup in Prisma
+        let foundDoc = normalizedType === 'order'
+            ? await prisma.medicalOrder.findFirst({ where: { id: cleanId, userId: tenantId } })
+            : await prisma.prescription.findFirst({ where: { id: cleanId, userId: tenantId } });
+
+        // Read-only fallback to legacy JSON for unmigrated records
+        if (!foundDoc) {
+            const fileName = normalizedType === 'order' ? 'orders.json' : 'prescriptions.json';
+            const filePath = path.join(getUserDataDir(tenantId), 'vitacore', fileName);
+            try {
+                const raw = await fs.readFile(filePath, 'utf-8');
+                const items = JSON.parse(raw);
+                if (Array.isArray(items)) {
+                    foundDoc = items.find(item => item && item.id === cleanId) || null;
+                }
+            } catch {
+                foundDoc = null;
             }
-        } catch {
-            foundDoc = null;
         }
 
         if (!foundDoc) {
@@ -88,6 +99,14 @@ export async function POST(request) {
 
         const token = signValidationToken(tenantId, cleanId, normalizedType);
         const pathUrl = `/validar-receta/${encodeURIComponent(cleanId)}?token=${encodeURIComponent(token)}`;
+        await logVitacoreAudit({
+            tenantId,
+            session,
+            action: 'public_link.reissue',
+            entityType: normalizedType,
+            entityId: cleanId,
+            request
+        });
         return NextResponse.json({
             success: true,
             type: normalizedType,

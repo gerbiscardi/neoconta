@@ -1,41 +1,29 @@
 import { NextResponse } from 'next/server';
-import fs from 'fs/promises';
-import path from 'path';
 import crypto from 'crypto';
-import { getServerSession, authorizeTenantAccess } from '@/lib/auth';
-import { getUserDataDir } from '@/lib/dataPaths';
+import prisma from '@/lib/db';
+import { getServerSession } from '@/lib/auth';
 import { signValidationToken } from '@/lib/publicTokens';
+import { authorizeVitacoreAccess, resolveVerifiedClinicalActor } from '@/lib/vitacore/permissions';
+import { logVitacoreAudit } from '@/lib/vitacore/audit';
 
-const ORDER_ROLES = ['cliente', 'admin', 'user', 'owner', 'vitacore-professional'];
-
-function getOrdersFilePath(userId) {
-    return path.join(getUserDataDir(userId), 'vitacore', 'orders.json');
-}
-
-async function ensureDirectoryExists(filePath) {
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
-}
-
-async function readOrders(userId) {
-    const filePath = getOrdersFilePath(userId);
+function parseJson(str, fallback = []) {
+    if (!str) return fallback;
     try {
-        const data = await fs.readFile(filePath, 'utf-8');
-        return JSON.parse(data);
+        return JSON.parse(str);
     } catch {
-        return [];
+        return fallback;
     }
 }
 
-async function writeOrders(userId, orders) {
-    const filePath = getOrdersFilePath(userId);
-    await ensureDirectoryExists(filePath);
-    await fs.writeFile(filePath, JSON.stringify(orders, null, 2), 'utf-8');
-}
-
-function attachToken(userId, item) {
+function hydrateOrder(tenantId, ord) {
+    if (!ord) return null;
     return {
-        ...item,
-        validateToken: signValidationToken(userId, item.id, 'order')
+        ...ord,
+        studies: parseJson(ord.studiesJson, []),
+        validateToken: signValidationToken(tenantId, ord.id, 'order'),
+        regulatoryNotice: ord.regulatoryStatus === 'interno_no_homologado'
+            ? 'Orden clínica interna emitida por Vitacore. La firma digitalizada, hash SHA-256 y QR acreditan emisión interna en el consultorio y NO equivalen automáticamente a una orden homologada en redes externas.'
+            : null
     };
 }
 
@@ -43,33 +31,37 @@ export async function GET(request) {
     try {
         const session = await getServerSession(request);
         const { searchParams } = new URL(request.url);
-        const auth = authorizeTenantAccess(session, searchParams.get('userId'), {
-            allowedRoles: ORDER_ROLES
-        });
+        const auth = authorizeVitacoreAccess(session, searchParams.get('userId'), 'clinical_read');
         if (!auth.authorized) {
             return NextResponse.json({ error: auth.error }, { status: auth.status });
         }
 
-        const userId = auth.tenantId;
+        const tenantId = auth.tenantId;
         const patientId = searchParams.get('patientId');
         const orderId = searchParams.get('orderId');
 
-        const orders = await readOrders(userId);
-
         if (orderId) {
-            const found = orders.find(o => o.id === orderId);
+            const found = await prisma.medicalOrder.findFirst({
+                where: { id: String(orderId), userId: tenantId }
+            });
             if (!found) {
                 return NextResponse.json({ error: 'Orden no encontrada' }, { status: 404 });
             }
-            return NextResponse.json({ success: true, order: attachToken(userId, found) });
+            return NextResponse.json({ success: true, order: hydrateOrder(tenantId, found) });
         }
 
-        if (patientId) {
-            const filtered = orders.filter(o => o.patientId === patientId).map(o => attachToken(userId, o));
-            return NextResponse.json({ success: true, orders: filtered });
-        }
+        const orders = await prisma.medicalOrder.findMany({
+            where: {
+                userId: tenantId,
+                ...(patientId ? { patientId: String(patientId) } : {})
+            },
+            orderBy: { createdAt: 'desc' }
+        });
 
-        return NextResponse.json({ success: true, orders: orders.map(o => attachToken(userId, o)) });
+        return NextResponse.json({
+            success: true,
+            orders: orders.map(o => hydrateOrder(tenantId, o))
+        });
     } catch (error) {
         console.error('Error in /api/vitacore/orders GET:', error);
         return NextResponse.json({ error: 'Error interno del servidor' }, { status: 500 });
@@ -82,53 +74,106 @@ export async function POST(request) {
         const body = await request.json();
         const { userId: requestedUserId, order } = body || {};
 
-        const auth = authorizeTenantAccess(session, requestedUserId, {
-            allowedRoles: ORDER_ROLES
-        });
+        const auth = authorizeVitacoreAccess(session, requestedUserId, 'order_studies');
         if (!auth.authorized) {
             return NextResponse.json({ error: auth.error }, { status: auth.status });
         }
-        const userId = auth.tenantId;
+        const tenantId = auth.tenantId;
 
         if (!order || !order.patientId || !Array.isArray(order.studies) || order.studies.length === 0) {
             return NextResponse.json({ error: 'Faltan datos obligatorios para emitir la orden médica' }, { status: 400 });
         }
 
-        const orders = await readOrders(userId);
+        const patient = await prisma.patient.findFirst({
+            where: { id: String(order.patientId), userId: tenantId }
+        });
+        if (!patient) {
+            return NextResponse.json({ error: 'Paciente no encontrado en esta organización' }, { status: 404 });
+        }
+
+        const actorRes = await resolveVerifiedClinicalActor(session, tenantId, {
+            requestedProfessionalId: order.professionalId || null,
+            requireOrderStudies: true
+        });
+        if (!actorRes.ok) {
+            return NextResponse.json({ error: actorRes.error }, { status: actorRes.status });
+        }
+        const actor = actorRes.actor;
+
+        const cleanStudies = order.studies
+            .filter(s => s && String(s.name || '').trim())
+            .map(s => ({
+                name: String(s.name).trim(),
+                loincCode: String(s.loincCode || '').trim(),
+                clinicalNotes: String(s.clinicalNotes || '').trim()
+            }));
+
+        if (cleanStudies.length === 0) {
+            return NextResponse.json({ error: 'Debe especificar al menos un estudio válido' }, { status: 400 });
+        }
+
         const orderId = 'ord_' + crypto.randomBytes(6).toString('hex');
         const issuedAt = new Date().toISOString();
+        const expiresAt = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
 
-        const rawPayload = `${orderId}|${userId}|${order.patientId}|${order.patientDni || ''}|${JSON.stringify(order.studies)}|${issuedAt}`;
+        const rawPayload = `${orderId}|${tenantId}|${patient.id}|${patient.dni}|${actor.id}|${actor.matricula}|${JSON.stringify(cleanStudies)}|${issuedAt}`;
         const sha256Hash = crypto.createHash('sha256').update(rawPayload).digest('hex');
 
-        const newOrder = {
-            id: orderId,
-            hash: sha256Hash,
-            patientId: order.patientId,
-            patientName: order.patientName || '',
-            patientDni: order.patientDni || '',
-            patientSocialSecurity: order.patientSocialSecurity || '',
-            patientAffiliateNumber: order.patientAffiliateNumber || '',
-            professionalId: order.professionalId || session.id,
-            professionalName: order.professionalName || session.nombre,
-            professionalSpecialty: order.professionalSpecialty || '',
-            professionalMatricula: order.professionalMatricula || '',
-            professionalCuit: order.professionalCuit || '',
-            category: order.category || 'Laboratorio / Análisis Clínicos',
-            presumptiveDiagnosis: order.presumptiveDiagnosis || '',
-            studies: order.studies || [],
-            clinicalSummary: order.clinicalSummary || '',
-            useDigitalSignature: order.useDigitalSignature === true,
-            signatureUrl: order.signatureUrl || null,
-            issuedAt,
-            expiresAt: new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString(),
-            status: 'emitida'
-        };
+        const created = await prisma.medicalOrder.create({
+            data: {
+                id: orderId,
+                userId: tenantId,
+                patientId: patient.id,
+                consultationId: order.consultationId ? String(order.consultationId) : null,
+                hash: sha256Hash,
+                patientName: patient.name,
+                patientDni: patient.dni,
+                patientSocialSecurity: patient.obraSocial || '',
+                patientAffiliateNumber: patient.affiliateNumber || '',
+                date: issuedAt.slice(0, 10),
+                category: String(order.category || 'Laboratorio / Análisis Clínicos').trim(),
+                presumptiveDiagnosis: order.presumptiveDiagnosis ? String(order.presumptiveDiagnosis).trim() : null,
+                loincCode: cleanStudies[0]?.loincCode || null,
+                loincName: cleanStudies[0]?.name || null,
+                studiesJson: JSON.stringify(cleanStudies),
+                clinicalSummary: order.clinicalSummary ? String(order.clinicalSummary).trim() : null,
+                notes: order.clinicalSummary ? String(order.clinicalSummary).trim() : null,
+                professionalId: actor.id,
+                professionalName: actor.nombre,
+                professionalSpecialty: actor.specialty,
+                professionalMatricula: actor.matricula || null,
+                professionalCuit: actor.cuit || null,
+                authorUserId: actor.id,
+                documentCategory: 'documento_clinico_interno',
+                regulatoryStatus: 'interno_no_homologado',
+                useDigitalSignature: order.useDigitalSignature === true && Boolean(actor.signatureUrl || order.signatureUrl),
+                signatureUrl: order.useDigitalSignature === true ? (actor.signatureUrl || null) : null,
+                issuedAt,
+                expiresAt,
+                status: 'emitida'
+            }
+        });
 
-        orders.unshift(newOrder);
-        await writeOrders(userId, orders);
+        await logVitacoreAudit({
+            tenantId,
+            session,
+            action: 'medical_order.issue',
+            entityType: 'medical_order',
+            entityId: created.id,
+            patientId: patient.id,
+            details: {
+                hash: sha256Hash,
+                studiesCount: cleanStudies.length,
+                category: created.category,
+                documentCategory: created.documentCategory
+            },
+            request
+        });
 
-        return NextResponse.json({ success: true, order: attachToken(userId, newOrder) }, { status: 201 });
+        return NextResponse.json({
+            success: true,
+            order: hydrateOrder(tenantId, created)
+        }, { status: 201 });
     } catch (error) {
         console.error('Error in /api/vitacore/orders POST:', error);
         return NextResponse.json({ error: 'Error interno del servidor' }, { status: 500 });
@@ -139,28 +184,45 @@ export async function DELETE(request) {
     try {
         const session = await getServerSession(request);
         const { searchParams } = new URL(request.url);
-        const auth = authorizeTenantAccess(session, searchParams.get('userId'), {
-            allowedRoles: ORDER_ROLES
-        });
+        const auth = authorizeVitacoreAccess(session, searchParams.get('userId'), 'order_studies');
         if (!auth.authorized) {
             return NextResponse.json({ error: auth.error }, { status: auth.status });
         }
-        const userId = auth.tenantId;
+        const tenantId = auth.tenantId;
         const orderId = searchParams.get('orderId');
+        const reason = searchParams.get('reason') || 'Anulación solicitada por profesional';
 
         if (!orderId) {
             return NextResponse.json({ error: 'orderId es requerido' }, { status: 400 });
         }
 
-        const orders = await readOrders(userId);
-        const index = orders.findIndex(o => o.id === orderId);
-        if (index === -1) {
+        const existing = await prisma.medicalOrder.findFirst({
+            where: { id: String(orderId), userId: tenantId }
+        });
+        if (!existing) {
             return NextResponse.json({ error: 'Orden no encontrada' }, { status: 404 });
         }
 
-        orders[index].status = 'anulada';
-        orders[index].annulledAt = new Date().toISOString();
-        await writeOrders(userId, orders);
+        await prisma.medicalOrder.update({
+            where: { id: existing.id },
+            data: {
+                status: 'anulada',
+                annulledAt: new Date(),
+                annulledBy: session.id,
+                annulledReason: String(reason).slice(0, 250)
+            }
+        });
+
+        await logVitacoreAudit({
+            tenantId,
+            session,
+            action: 'medical_order.annul',
+            entityType: 'medical_order',
+            entityId: existing.id,
+            patientId: existing.patientId,
+            details: { reason },
+            request
+        });
 
         return NextResponse.json({ success: true, message: 'Orden anulada exitosamente' });
     } catch (error) {

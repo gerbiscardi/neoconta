@@ -1,23 +1,79 @@
 import { NextResponse } from 'next/server';
-import fs from 'fs/promises';
-import path from 'path';
 import crypto from 'crypto';
-import { getServerSession, authorizeTenantAccess } from '@/lib/auth';
-import { getUserDataDir } from '@/lib/dataPaths';
+import prisma from '@/lib/db';
+import { getServerSession } from '@/lib/auth';
+import { authorizeVitacoreAccess, resolveVerifiedClinicalActor } from '@/lib/vitacore/permissions';
+import { logVitacoreAudit } from '@/lib/vitacore/audit';
 
-const CLINICAL_ROLES = ['cliente', 'admin', 'user', 'owner', 'vitacore-professional'];
-
-function getFilePath(userId) {
-    return path.join(getUserDataDir(userId), 'vitacore', 'patients.json');
+function parseJson(str, fallback = null) {
+    if (!str) return fallback;
+    try {
+        return JSON.parse(str);
+    } catch {
+        return fallback;
+    }
 }
 
+function hydrateConsultation(c) {
+    if (!c) return null;
+    return {
+        ...c,
+        tags: parseJson(c.tagsJson, []),
+        vitals: parseJson(c.vitalsJson, null),
+        diagnoses: parseJson(c.diagnosesJson, []),
+        specialtyData: parseJson(c.specialtyDataJson, null),
+        attachments: parseJson(c.attachmentsJson, []),
+        addenda: parseJson(c.addendaJson, []),
+        versionHistory: parseJson(c.versionHistoryJson, [])
+    };
+}
+
+// GET: Retrieve authoritative Prisma consultations for a patient or clinic
+export async function GET(request) {
+    try {
+        const session = await getServerSession(request);
+        const { searchParams } = new URL(request.url);
+        const auth = authorizeVitacoreAccess(session, searchParams.get('userId'), 'clinical_read');
+        if (!auth.authorized) {
+            return NextResponse.json({ error: auth.error }, { status: auth.status });
+        }
+
+        const patientId = searchParams.get('patientId');
+        const specialty = searchParams.get('specialty');
+        const status = searchParams.get('status');
+        const includeAnnulled = searchParams.get('includeAnnulled') !== 'false';
+
+        const where = {
+            patient: { userId: auth.tenantId },
+            ...(patientId ? { patientId: String(patientId) } : {}),
+            ...(specialty ? { specialty: String(specialty) } : {}),
+            ...(status ? { status: String(status) } : {}),
+            ...(!includeAnnulled ? { status: { not: 'anulada' } } : {})
+        };
+
+        const consultations = await prisma.consultation.findMany({
+            where,
+            orderBy: [{ date: 'desc' }, { createdAt: 'desc' }]
+        });
+
+        return NextResponse.json({
+            success: true,
+            consultations: consultations.map(hydrateConsultation)
+        });
+    } catch (error) {
+        console.error('Error in /api/vitacore/consultations GET:', error);
+        return NextResponse.json({ error: 'Error interno del servidor' }, { status: 500 });
+    }
+}
+
+// POST: Create an authoritative clinical consultation/evolution in Prisma
 export async function POST(request) {
     try {
         const session = await getServerSession(request);
         const body = await request.json();
         const { userId, patientId, consultation } = body || {};
 
-        const auth = authorizeTenantAccess(session, userId, { allowedRoles: CLINICAL_ROLES });
+        const auth = authorizeVitacoreAccess(session, userId, 'clinical_write');
         if (!auth.authorized) {
             return NextResponse.json({ error: auth.error }, { status: auth.status });
         }
@@ -26,145 +82,335 @@ export async function POST(request) {
             return NextResponse.json({ error: 'patientId y motivo de consulta son requeridos' }, { status: 400 });
         }
 
-        const filePath = getFilePath(auth.tenantId);
-        let patients = [];
-        try {
-            const data = await fs.readFile(filePath, 'utf-8');
-            patients = JSON.parse(data);
-        } catch {
-            return NextResponse.json({ error: 'Fichero clínico no encontrado' }, { status: 404 });
+        const patient = await prisma.patient.findFirst({
+            where: { id: String(patientId), userId: auth.tenantId }
+        });
+        if (!patient) {
+            return NextResponse.json({ error: 'Paciente no encontrado en esta organización' }, { status: 404 });
         }
 
-        const index = patients.findIndex(p => p.id === patientId);
-        if (index === -1) {
-            return NextResponse.json({ error: 'Paciente no encontrado' }, { status: 404 });
+        const requestedStatus = consultation.status === 'borrador' ? 'borrador' : 'cerrada';
+        const actorRes = await resolveVerifiedClinicalActor(session, auth.tenantId, {
+            requestedProfessionalId: consultation.professionalId || null,
+            requireSignClinical: requestedStatus === 'cerrada'
+        });
+        if (!actorRes.ok) {
+            return NextResponse.json({ error: actorRes.error }, { status: actorRes.status });
+        }
+        const actor = actorRes.actor;
+
+        const specialty = String(consultation.specialty || 'medicina_general').trim() || 'medicina_general';
+        const specialtySchemaVersion = String(consultation.specialtySchemaVersion || '1.0');
+        const now = new Date();
+
+        const created = await prisma.consultation.create({
+            data: {
+                id: `cons_${crypto.randomBytes(6).toString('hex')}`,
+                userId: auth.tenantId,
+                patientId: patient.id,
+                appointmentId: consultation.appointmentId ? String(consultation.appointmentId) : null,
+                date: consultation.date ? String(consultation.date) : now.toISOString(),
+                reason: String(consultation.reason).trim(),
+                observations: String(consultation.observations || ''),
+                prescription: String(consultation.prescription || ''),
+                clinicalPlan: consultation.clinicalPlan ? String(consultation.clinicalPlan) : null,
+                specialty,
+                specialtySchemaVersion,
+                specialtyDataJson: consultation.specialtyData !== undefined && consultation.specialtyData !== null
+                    ? JSON.stringify(consultation.specialtyData)
+                    : null,
+                vitalsJson: consultation.vitals !== undefined && consultation.vitals !== null
+                    ? JSON.stringify(consultation.vitals)
+                    : null,
+                diagnosesJson: Array.isArray(consultation.diagnoses)
+                    ? JSON.stringify(consultation.diagnoses)
+                    : null,
+                tagsJson: Array.isArray(consultation.tags) ? JSON.stringify(consultation.tags) : null,
+                attachmentsJson: Array.isArray(consultation.attachments) ? JSON.stringify(consultation.attachments) : null,
+                followUpDate: consultation.followUpDate ? String(consultation.followUpDate) : null,
+                followUpNotes: consultation.followUpNotes ? String(consultation.followUpNotes) : null,
+                isImportant: consultation.isImportant === true,
+                status: requestedStatus,
+                version: 1,
+                versionHistoryJson: JSON.stringify([]),
+                addendaJson: JSON.stringify([]),
+                professionalId: actor.id,
+                professionalName: actor.nombre,
+                professionalSpecialty: actor.specialty,
+                professionalMatricula: actor.matricula || null,
+                authorUserId: actor.id,
+                closedAt: requestedStatus === 'cerrada' ? now : null,
+                closedBy: requestedStatus === 'cerrada' ? actor.id : null,
+                closedByName: requestedStatus === 'cerrada' ? actor.nombre : null,
+                aiAssisted: consultation.aiAssisted === true,
+                aiApprovedBy: consultation.aiAssisted === true && consultation.aiApproved === true ? actor.id : null,
+                aiApprovedAt: consultation.aiAssisted === true && consultation.aiApproved === true ? now : null,
+                isError: false
+            }
+        });
+
+        // If linked to an appointment, link consultationId without auto-issuing any invoice
+        if (consultation.appointmentId) {
+            await prisma.appointment.updateMany({
+                where: { id: String(consultation.appointmentId), userId: auth.tenantId },
+                data: { consultationId: created.id }
+            }).catch(() => {});
         }
 
-        const newConsultation = {
-            id: `cons_${crypto.randomBytes(6).toString('hex')}`,
-            date: consultation.date || new Date().toISOString(),
-            reason: String(consultation.reason).trim(),
-            observations: String(consultation.observations || ''),
-            prescription: String(consultation.prescription || ''),
-            tags: Array.isArray(consultation.tags) ? consultation.tags : [],
-            isImportant: consultation.isImportant === true,
-            professionalId: session.id,
-            professionalName: session.nombre,
-            created_at: new Date().toISOString()
-        };
+        await logVitacoreAudit({
+            tenantId: auth.tenantId,
+            session,
+            action: requestedStatus === 'cerrada' ? 'consultation.create_and_close' : 'consultation.create_draft',
+            entityType: 'consultation',
+            entityId: created.id,
+            patientId: patient.id,
+            details: { specialty, status: requestedStatus, aiAssisted: created.aiAssisted },
+            request
+        });
 
-        if (!patients[index].consultations) {
-            patients[index].consultations = [];
-        }
-
-        patients[index].consultations.push(newConsultation);
-        patients[index].consultations.sort((a, b) => new Date(b.date) - new Date(a.date));
-
-        await fs.writeFile(filePath, JSON.stringify(patients, null, 2), 'utf-8');
-        return NextResponse.json({ success: true, consultation: newConsultation }, { status: 201 });
+        return NextResponse.json({
+            success: true,
+            consultation: hydrateConsultation(created)
+        }, { status: 201 });
     } catch (error) {
         console.error('Error in /api/vitacore/consultations POST:', error);
         return NextResponse.json({ error: 'Error interno del servidor' }, { status: 500 });
     }
 }
 
+// PUT: Edit draft with version snapshot, close draft, OR append immutable addendum to closed record
 export async function PUT(request) {
     try {
         const session = await getServerSession(request);
         const body = await request.json();
-        const { userId, patientId, consultationId, updatedData } = body || {};
+        const { userId, patientId, consultationId, updatedData, action, addendum } = body || {};
 
-        const auth = authorizeTenantAccess(session, userId, { allowedRoles: CLINICAL_ROLES });
+        const auth = authorizeVitacoreAccess(session, userId, 'clinical_write');
         if (!auth.authorized) {
             return NextResponse.json({ error: auth.error }, { status: auth.status });
         }
 
-        if (!patientId || !consultationId || !updatedData) {
-            return NextResponse.json({ error: 'patientId, consultationId y updatedData son requeridos' }, { status: 400 });
+        if (!consultationId) {
+            return NextResponse.json({ error: 'consultationId es requerido' }, { status: 400 });
         }
 
-        const filePath = getFilePath(auth.tenantId);
-        let patients = [];
-        try {
-            const data = await fs.readFile(filePath, 'utf-8');
-            patients = JSON.parse(data);
-        } catch {
-            return NextResponse.json({ error: 'Fichero clínico no encontrado' }, { status: 404 });
+        const existing = await prisma.consultation.findFirst({
+            where: {
+                id: String(consultationId),
+                ...(patientId ? { patientId: String(patientId) } : {}),
+                patient: { userId: auth.tenantId }
+            }
+        });
+        if (!existing) {
+            return NextResponse.json({ error: 'Evolución clínica no encontrada en esta organización' }, { status: 404 });
         }
 
-        const pIndex = patients.findIndex(p => p.id === patientId);
-        if (pIndex === -1) {
-            return NextResponse.json({ error: 'Paciente no encontrado' }, { status: 404 });
+        if (existing.status === 'anulada') {
+            return NextResponse.json({ error: 'No se puede modificar una evolución clínica anulada.' }, { status: 409 });
         }
 
-        const consultations = patients[pIndex].consultations || [];
-        const cIndex = consultations.findIndex(c => c.id === consultationId);
-        if (cIndex === -1) {
-            return NextResponse.json({ error: 'Consulta no encontrada' }, { status: 404 });
+        const actorRes = await resolveVerifiedClinicalActor(session, auth.tenantId, {
+            requireSignClinical: action === 'close' || action === 'add_addendum' || updatedData?.status === 'cerrada'
+        });
+        if (!actorRes.ok) {
+            return NextResponse.json({ error: actorRes.error }, { status: actorRes.status });
+        }
+        const actor = actorRes.actor;
+
+        // Branch 1: Append immutable addendum (allowed on closed consultations; preserves original record untouched)
+        if (action === 'add_addendum') {
+            const text = String(addendum?.text || updatedData?.addendumText || '').trim();
+            if (!text) {
+                return NextResponse.json({ error: 'El texto de la adenda clínica es requerido.' }, { status: 400 });
+            }
+            const currentAddenda = parseJson(existing.addendaJson, []);
+            const newAddendum = {
+                id: `add_${crypto.randomBytes(5).toString('hex')}`,
+                type: String(addendum?.type || 'aclaracion'), // 'aclaracion' | 'rectificacion' | 'resultado_estudio' | 'seguimiento'
+                text,
+                authorId: actor.id,
+                authorName: actor.nombre,
+                authorSpecialty: actor.specialty,
+                authorMatricula: actor.matricula || null,
+                createdAt: new Date().toISOString()
+            };
+            const nextAddenda = [...currentAddenda, newAddendum];
+
+            const updated = await prisma.consultation.update({
+                where: { id: existing.id },
+                data: {
+                    addendaJson: JSON.stringify(nextAddenda)
+                }
+            });
+
+            await logVitacoreAudit({
+                tenantId: auth.tenantId,
+                session,
+                action: 'consultation.add_addendum',
+                entityType: 'consultation',
+                entityId: existing.id,
+                patientId: existing.patientId,
+                details: { addendumId: newAddendum.id, type: newAddendum.type },
+                request
+            });
+
+            return NextResponse.json({
+                success: true,
+                addendum: newAddendum,
+                consultation: hydrateConsultation(updated)
+            });
         }
 
-        consultations[cIndex] = {
-            ...consultations[cIndex],
-            date: updatedData.date ?? consultations[cIndex].date,
-            reason: updatedData.reason ?? consultations[cIndex].reason,
-            observations: updatedData.observations ?? consultations[cIndex].observations,
-            prescription: updatedData.prescription ?? consultations[cIndex].prescription,
-            tags: Array.isArray(updatedData.tags) ? updatedData.tags : consultations[cIndex].tags,
-            isImportant: updatedData.isImportant ?? consultations[cIndex].isImportant
-        };
+        // Branch 2: Closed consultation immutability guard
+        if (existing.status === 'cerrada') {
+            // Only allow toggling bookmark flag (`isImportant`) without mutating clinical content
+            const incomingKeys = Object.keys(updatedData || {});
+            const isOnlyBookmarkToggle = incomingKeys.length === 1 && incomingKeys[0] === 'isImportant';
+            if (!isOnlyBookmarkToggle) {
+                return NextResponse.json({
+                    error: 'Una evolución clínica cerrada es inmutable y conserva sus registros originales. Para rectificar o ampliar información, registrá una adenda clínica.',
+                    requiresAddendum: true
+                }, { status: 409 });
+            }
 
-        consultations.sort((a, b) => new Date(b.date) - new Date(a.date));
-        patients[pIndex].consultations = consultations;
+            const updated = await prisma.consultation.update({
+                where: { id: existing.id },
+                data: { isImportant: Boolean(updatedData.isImportant) }
+            });
+            return NextResponse.json({ success: true, consultation: hydrateConsultation(updated) });
+        }
 
-        await fs.writeFile(filePath, JSON.stringify(patients, null, 2), 'utf-8');
-        return NextResponse.json({ success: true, consultation: consultations[cIndex] });
+        // Branch 3: Draft edit with full immutable version snapshot (and optional closing)
+        const history = parseJson(existing.versionHistoryJson, []);
+        history.push({
+            version: existing.version,
+            savedAt: new Date().toISOString(),
+            editedBy: actor.id,
+            editedByName: actor.nombre,
+            snapshot: {
+                date: existing.date,
+                reason: existing.reason,
+                observations: existing.observations,
+                prescription: existing.prescription,
+                clinicalPlan: existing.clinicalPlan,
+                specialty: existing.specialty,
+                specialtyData: parseJson(existing.specialtyDataJson, null),
+                vitals: parseJson(existing.vitalsJson, null),
+                diagnoses: parseJson(existing.diagnosesJson, [])
+            }
+        });
+
+        const shouldClose = action === 'close' || updatedData?.status === 'cerrada';
+        const now = new Date();
+
+        const updated = await prisma.consultation.update({
+            where: { id: existing.id },
+            data: {
+                date: updatedData?.date ?? existing.date,
+                reason: updatedData?.reason !== undefined ? String(updatedData.reason).trim() : existing.reason,
+                observations: updatedData?.observations !== undefined ? String(updatedData.observations) : existing.observations,
+                prescription: updatedData?.prescription !== undefined ? String(updatedData.prescription) : existing.prescription,
+                clinicalPlan: updatedData?.clinicalPlan !== undefined ? String(updatedData.clinicalPlan) : existing.clinicalPlan,
+                specialty: updatedData?.specialty !== undefined ? String(updatedData.specialty) : existing.specialty,
+                specialtySchemaVersion: updatedData?.specialtySchemaVersion !== undefined ? String(updatedData.specialtySchemaVersion) : existing.specialtySchemaVersion,
+                specialtyDataJson: updatedData?.specialtyData !== undefined ? JSON.stringify(updatedData.specialtyData) : existing.specialtyDataJson,
+                vitalsJson: updatedData?.vitals !== undefined ? JSON.stringify(updatedData.vitals) : existing.vitalsJson,
+                diagnosesJson: Array.isArray(updatedData?.diagnoses) ? JSON.stringify(updatedData.diagnoses) : existing.diagnosesJson,
+                tagsJson: Array.isArray(updatedData?.tags) ? JSON.stringify(updatedData.tags) : existing.tagsJson,
+                attachmentsJson: Array.isArray(updatedData?.attachments) ? JSON.stringify(updatedData.attachments) : existing.attachmentsJson,
+                followUpDate: updatedData?.followUpDate !== undefined ? (updatedData.followUpDate || null) : existing.followUpDate,
+                followUpNotes: updatedData?.followUpNotes !== undefined ? (updatedData.followUpNotes || null) : existing.followUpNotes,
+                isImportant: updatedData?.isImportant !== undefined ? Boolean(updatedData.isImportant) : existing.isImportant,
+                version: existing.version + 1,
+                versionHistoryJson: JSON.stringify(history),
+                status: shouldClose ? 'cerrada' : 'borrador',
+                closedAt: shouldClose ? now : existing.closedAt,
+                closedBy: shouldClose ? actor.id : existing.closedBy,
+                closedByName: shouldClose ? actor.nombre : existing.closedByName,
+                aiAssisted: updatedData?.aiAssisted !== undefined ? Boolean(updatedData.aiAssisted) : existing.aiAssisted,
+                aiApprovedBy: updatedData?.aiApproved === true ? actor.id : existing.aiApprovedBy,
+                aiApprovedAt: updatedData?.aiApproved === true ? now : existing.aiApprovedAt
+            }
+        });
+
+        await logVitacoreAudit({
+            tenantId: auth.tenantId,
+            session,
+            action: shouldClose ? 'consultation.close' : 'consultation.update_draft',
+            entityType: 'consultation',
+            entityId: existing.id,
+            patientId: existing.patientId,
+            details: { version: updated.version, status: updated.status },
+            request
+        });
+
+        return NextResponse.json({
+            success: true,
+            consultation: hydrateConsultation(updated)
+        });
     } catch (error) {
         console.error('Error in /api/vitacore/consultations PUT:', error);
         return NextResponse.json({ error: 'Error interno del servidor' }, { status: 500 });
     }
 }
 
+// DELETE: Logical annulment ONLY (NEVER physically deletes clinical records)
 export async function DELETE(request) {
     try {
         const session = await getServerSession(request);
         const { searchParams } = new URL(request.url);
-        const auth = authorizeTenantAccess(session, searchParams.get('userId'), { allowedRoles: CLINICAL_ROLES });
+        const auth = authorizeVitacoreAccess(session, searchParams.get('userId'), 'clinical_write');
         if (!auth.authorized) {
             return NextResponse.json({ error: auth.error }, { status: auth.status });
         }
 
         const patientId = searchParams.get('patientId');
         const consultationId = searchParams.get('consultationId');
+        const reason = searchParams.get('reason') || 'Registro anulado por error de carga';
 
-        if (!patientId || !consultationId) {
-            return NextResponse.json({ error: 'patientId y consultationId son requeridos' }, { status: 400 });
+        if (!consultationId) {
+            return NextResponse.json({ error: 'consultationId es requerido' }, { status: 400 });
         }
 
-        const filePath = getFilePath(auth.tenantId);
-        let patients = [];
-        try {
-            const data = await fs.readFile(filePath, 'utf-8');
-            patients = JSON.parse(data);
-        } catch {
-            return NextResponse.json({ error: 'Fichero clínico no encontrado' }, { status: 404 });
+        const existing = await prisma.consultation.findFirst({
+            where: {
+                id: String(consultationId),
+                ...(patientId ? { patientId: String(patientId) } : {}),
+                patient: { userId: auth.tenantId }
+            }
+        });
+        if (!existing) {
+            return NextResponse.json({ error: 'Consulta no encontrada en esta organización' }, { status: 404 });
         }
 
-        const pIndex = patients.findIndex(p => p.id === patientId);
-        if (pIndex === -1) {
-            return NextResponse.json({ error: 'Paciente no encontrado' }, { status: 404 });
-        }
+        const annulled = await prisma.consultation.update({
+            where: { id: existing.id },
+            data: {
+                status: 'anulada',
+                isError: true,
+                annulledAt: new Date(),
+                annulledBy: session.id,
+                annulledReason: String(reason).slice(0, 300)
+            }
+        });
 
-        const consultations = patients[pIndex].consultations || [];
-        const cIndex = consultations.findIndex(c => c.id === consultationId);
-        if (cIndex === -1) {
-            return NextResponse.json({ error: 'Consulta no encontrada' }, { status: 404 });
-        }
+        await logVitacoreAudit({
+            tenantId: auth.tenantId,
+            session,
+            action: 'consultation.annul',
+            entityType: 'consultation',
+            entityId: existing.id,
+            patientId: existing.patientId,
+            details: { reason: annulled.annulledReason, preservationMode: 'logical_annulment' },
+            request
+        });
 
-        consultations.splice(cIndex, 1);
-        patients[pIndex].consultations = consultations;
-
-        await fs.writeFile(filePath, JSON.stringify(patients, null, 2), 'utf-8');
-        return NextResponse.json({ success: true, message: 'Consulta eliminada' });
+        return NextResponse.json({
+            success: true,
+            annulled: true,
+            consultation: hydrateConsultation(annulled),
+            message: 'Evolución marcada como anulada conservando su registro original para trazabilidad clínica.'
+        });
     } catch (error) {
         console.error('Error in /api/vitacore/consultations DELETE:', error);
         return NextResponse.json({ error: 'Error interno del servidor' }, { status: 500 });

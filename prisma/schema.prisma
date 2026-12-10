@@ -38,81 +38,374 @@ model UserConfig {
 }
 
 model Patient {
-  id               String         @id @default(uuid())
-  userId           String
-  name             String
-  dni              String
-  birthDate        String?
-  phone            String?
-  email            String?
-  obraSocial       String?
-  affiliateNumber  String?
-  importantDetails String?
-  createdAt        DateTime       @default(now())
-  updatedAt        DateTime       @updatedAt
-  consultations    Consultation[]
+  id                    String                  @id @default(uuid())
+  userId                String
+  name                  String
+  dni                   String
+  normalizedDni         String?
+  birthDate             String?
+  sex                   String?
+  phone                 String?
+  email                 String?
+  address               String?
+  emergencyContact      String?
+  bloodType             String?
+  obraSocial            String?
+  affiliateNumber       String?
+  importantDetails      String?
+  allergiesJson         String?
+  medicationsJson       String?
+  activeProblemsJson    String?
+  chronicConditionsJson String?
+  medicalBackgroundJson String?
+  consentStatus         String                  @default("pendiente") // "pendiente" | "otorgado" | "revocado"
+  consentSignedAt       DateTime?
+  status                String                  @default("active") // "active" | "archived"
+  archivedAt            DateTime?
+  archivedBy            String?
+  archiveReason         String?
+  createdBy             String?
+  updatedBy             String?
+  createdAt             DateTime                @default(now())
+  updatedAt             DateTime                @updatedAt
+  consultations         Consultation[]
+  prescriptions         Prescription[]
+  medicalOrders         MedicalOrder[]
+  billingRecords        VitacoreBillingRecord[]
+
+  @@index([userId, status])
+  @@index([userId, dni])
+  @@index([userId, normalizedDni])
 }
 
 model Consultation {
-  id                    String   @id @default(uuid())
-  patientId             String
-  patient               Patient  @relation(fields: [patientId], references: [id], onDelete: Cascade)
-  date                  String
-  reason                String?
-  observations          String?
-  prescription          String?
-  professionalId        String?
-  professionalName      String?
-  professionalSpecialty String?
-  isError               Boolean  @default(false)
-  createdAt             DateTime @default(now())
+  id                     String    @id @default(uuid())
+  userId                 String?
+  patientId              String
+  patient                Patient   @relation(fields: [patientId], references: [id], onDelete: Restrict)
+  appointmentId          String?
+  date                   String
+  reason                 String?
+  observations           String?
+  prescription           String?
+  clinicalPlan           String?
+  specialty              String    @default("medicina_general")
+  specialtySchemaVersion String    @default("1.0")
+  specialtyDataJson      String?
+  vitalsJson             String?
+  diagnosesJson          String?
+  tagsJson               String?
+  attachmentsJson        String?
+  followUpDate           String?
+  followUpNotes          String?
+  isImportant            Boolean   @default(false)
+  status                 String    @default("borrador") // "borrador" | "cerrada" | "anulada"
+  version                Int       @default(1)
+  versionHistoryJson     String?
+  addendaJson            String?
+  professionalId         String?
+  professionalName       String?
+  professionalSpecialty  String?
+  professionalMatricula  String?
+  authorUserId           String?
+  closedAt               DateTime?
+  closedBy               String?
+  closedByName           String?
+  annulledAt             DateTime?
+  annulledBy             String?
+  annulledReason         String?
+  aiAssisted             Boolean   @default(false)
+  aiApprovedBy           String?
+  aiApprovedAt           DateTime?
+  isError                Boolean   @default(false)
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@index([patientId, date])
+  @@index([userId, date])
+  @@index([userId, specialty])
 }
 
 model Appointment {
-  id                    String   @id @default(uuid())
+  id                    String    @id @default(uuid())
   userId                String
   patientId             String?
   patientName           String
   patientPhone          String
   date                  String
   time                  String
+  durationMinutes       Int       @default(30)
+  endTime               String?
   consultationType      String?
+  specialty             String?
+  serviceId             String?
+  serviceName           String?
+  locationId            String?
+  locationName          String?
+  resourceId            String?
+  resourceName          String?
   reason                String?
-  status                String   @default("pendiente")
+  status                String    @default("reservado") // "reservado" | "confirmado" | "en_espera" | "en_atencion" | "atendido" | "ausente" | "cancelado"
+  statusHistoryJson     String?
+  rescheduleHistoryJson String?
+  reminderStatus        String    @default("sin_enviar") // "sin_enviar" | "enlace_generado" | "confirmado_paciente" | "fallido"
+  reminderLastActionAt  DateTime?
+  reminderChannel       String?
+  arrivedAt             DateTime?
+  startedAt             DateTime?
+  finishedAt            DateTime?
+  consultationId        String?
   professionalId        String?
   professionalName      String?
   professionalSpecialty String?
   notes                 String?
-  createdAt             DateTime @default(now())
-  updatedAt             DateTime @updatedAt
+  createdBy             String?
+  updatedBy             String?
+  cancelledAt           DateTime?
+  cancelledReason       String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([userId, date])
+  @@index([userId, professionalId, date])
+  @@index([userId, patientId])
+  @@index([userId, status])
 }
 
 model Prescription {
-  id               String   @id @default(uuid())
-  userId           String
-  patientId        String
-  patientName      String?
-  date             String
-  prescriptionText String
-  professionalId   String?
-  professionalName String?
-  status           String   @default("valida")
-  createdAt        DateTime @default(now())
+  id                     String    @id @default(uuid())
+  userId                 String
+  patientId              String
+  patient                Patient?  @relation(fields: [patientId], references: [id], onDelete: Restrict)
+  consultationId         String?
+  hash                   String?
+  patientName            String?
+  patientDni             String?
+  patientSocialSecurity  String?
+  patientAffiliateNumber String?
+  date                   String
+  diagnosis              String?
+  prescriptionText       String
+  medicationsJson        String?
+  observations           String?
+  professionalId         String?
+  professionalName       String?
+  professionalSpecialty  String?
+  professionalMatricula  String?
+  professionalCuit       String?
+  authorUserId           String?
+  documentCategory       String    @default("documento_clinico_interno") // "documento_clinico_interno" | "receta_electronica_externa"
+  regulatoryStatus       String    @default("interno_no_homologado") // "interno_no_homologado" | "pendiente_integracion"
+  externalRegistryId     String?
+  useDigitalSignature    Boolean   @default(false)
+  signatureUrl           String?
+  issuedAt               String?
+  expiresAt              String?
+  status                 String    @default("activa") // "activa" | "anulada" | "vencida"
+  annulledAt             DateTime?
+  annulledBy             String?
+  annulledReason         String?
+  createdAt              DateTime  @default(now())
+
+  @@index([userId, patientId])
+  @@index([userId, status])
+  @@index([hash])
 }
 
 model MedicalOrder {
+  id                     String    @id @default(uuid())
+  userId                 String
+  patientId              String
+  patient                Patient?  @relation(fields: [patientId], references: [id], onDelete: Restrict)
+  consultationId         String?
+  hash                   String?
+  patientName            String?
+  patientDni             String?
+  patientSocialSecurity  String?
+  patientAffiliateNumber String?
+  date                   String
+  category               String?
+  presumptiveDiagnosis   String?
+  loincCode              String?
+  loincName              String?
+  studiesJson            String?
+  clinicalSummary        String?
+  notes                  String?
+  professionalId         String?
+  professionalName       String?
+  professionalSpecialty  String?
+  professionalMatricula  String?
+  professionalCuit       String?
+  authorUserId           String?
+  documentCategory       String    @default("documento_clinico_interno")
+  regulatoryStatus       String    @default("interno_no_homologado")
+  externalRegistryId     String?
+  useDigitalSignature    Boolean   @default(false)
+  signatureUrl           String?
+  issuedAt               String?
+  expiresAt              String?
+  status                 String    @default("emitida") // "emitida" | "realizada" | "anulada"
+  annulledAt             DateTime?
+  annulledBy             String?
+  annulledReason         String?
+  createdAt              DateTime  @default(now())
+
+  @@index([userId, patientId])
+  @@index([userId, status])
+  @@index([hash])
+}
+
+model VitacoreProfessionalProfile {
+  id                    String   @id @default(uuid())
+  userId                String   // Clinic tenant ID
+  accountId             String   @unique // Links to User.id
+  role                  String   @default("vitacore-professional") // "vitacore-professional" | "vitacore-receptionist" | "vitacore-admin" | "director_clinico"
+  nombre                String
+  email                 String
+  specialty             String?  @default("medicina_general")
+  specialtiesJson       String?
+  matricula             String?
+  matriculaTipo         String?  @default("MP") // "MN" | "MP" | "Otra"
+  matriculaJurisdiccion String?
+  matriculaVerified     Boolean  @default(false)
+  canPrescribe          Boolean  @default(true)
+  canOrderStudies       Boolean  @default(true)
+  canSignClinicalNotes  Boolean  @default(true)
+  canManageBilling      Boolean  @default(false)
+  cuit                  String?
+  signatureUrl          String?
+  status                String   @default("active") // "active" | "inactive"
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@index([userId, role])
+  @@index([userId, status])
+}
+
+model VitacoreClinicConfig {
+  id                      String   @id @default(uuid())
+  userId                  String   @unique
+  clinicName              String?
+  enabledSpecialtiesJson  String   @default("[\"medicina_general\"]")
+  customTemplatesJson     String?
+  locationsJson           String?
+  resourcesJson           String?
+  defaultSlotDuration     Int      @default(30)
+  allowOverbooking        Boolean  @default(false)
+  regulatoryAdapterStatus String   @default("no_homologado_interno")
+  updatedAt               DateTime @updatedAt
+}
+
+model VitacoreScheduleRule {
+  id                  String   @id @default(uuid())
+  userId              String
+  professionalId      String
+  locationId          String   @default("sede_principal")
+  locationName        String   @default("Sede Principal")
+  dayOfWeek           Int      // 0 (Dom) - 6 (Sab)
+  startTime           String   // "09:00"
+  endTime             String   // "17:00"
+  slotDurationMinutes Int      @default(30)
+  serviceTypesJson    String?
+  resourceId          String?
+  resourceName        String?
+  active              Boolean  @default(true)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@index([userId, professionalId, dayOfWeek])
+}
+
+model VitacoreScheduleException {
+  id             String   @id @default(uuid())
+  userId         String
+  professionalId String?  // null => applies to entire clinic (holiday / closure)
+  locationId     String?
+  date           String   // YYYY-MM-DD
+  type           String   // "feriado" | "ausencia" | "cambio_horario" | "bloqueo_recurso"
+  startTime      String?
+  endTime        String?
+  resourceId     String?
+  reason         String?
+  createdBy      String?
+  createdAt      DateTime @default(now())
+
+  @@index([userId, date])
+  @@index([userId, professionalId, date])
+}
+
+model VitacoreServiceCatalog {
+  id                String   @id @default(uuid())
+  userId            String
+  code              String
+  name              String
+  specialty         String   @default("medicina_general")
+  durationMinutes   Int      @default(30)
+  basePrice         Float    @default(0)
+  coverageRulesJson String?  // JSON array of { obraSocial, coveragePercent, fixedCopay }
+  active            Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([userId, specialty])
+  @@index([userId, active])
+}
+
+model VitacoreBillingRecord {
   id               String   @id @default(uuid())
   userId           String
   patientId        String
-  patientName      String?
-  date             String
-  loincCode        String?
-  loincName        String?
-  notes            String?
+  patient          Patient  @relation(fields: [patientId], references: [id], onDelete: Restrict)
+  patientName      String
   professionalId   String?
   professionalName String?
-  status           String   @default("solicitada")
+  appointmentId    String?
+  consultationId   String?
+  serviceId        String?
+  serviceName      String
+  date             String
+  coverageType     String   @default("particular") // "particular" | "obra_social" | "mixto"
+  obraSocial       String?
+  totalAmount      Float
+  coverageAmount   Float    @default(0)
+  patientCopay     Float
+  paidAmount       Float    @default(0)
+  balanceAmount    Float
+  paymentStatus    String   @default("pendiente") // "pendiente" | "parcial" | "pagado" | "anulado"
+  paymentsJson     String?  // Array of { id, date, amount, method, payerType, reference, recordedBy, recordedAt }
+  invoiceId        String?
+  invoiceCae       String?
+  invoiceNumber    String?
+  invoiceStatus    String   @default("sin_facturar") // "sin_facturar" | "facturado_arca" | "anulado"
+  notes            String?
+  createdBy        String?
+  updatedBy        String?
   createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([userId, date])
+  @@index([userId, patientId])
+  @@index([userId, paymentStatus])
+  @@index([userId, invoiceStatus])
+}
+
+model VitacoreAuditLog {
+  id          String   @id @default(uuid())
+  userId      String
+  actorId     String
+  actorName   String?
+  actorRole   String
+  action      String
+  entityType  String
+  entityId    String
+  patientId   String?
+  detailsJson String?
+  ipAddress   String?
+  createdAt   DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([userId, entityType, entityId])
+  @@index([userId, patientId])
 }
 
 model Invoice {
