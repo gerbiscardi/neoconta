@@ -138,6 +138,10 @@ async function runTests() {
     const isolatedDbPath = path.join(tmpRoot, 'isolated.db');
     await fs.copyFile(sourceDbPath, isolatedDbPath);
     const isolatedDbUrl = `file:${isolatedDbPath.replace(/\\/g, '/')}`;
+    execSync('npx prisma db push --skip-generate --accept-data-loss', {
+        env: { ...process.env, DATABASE_URL: isolatedDbUrl },
+        stdio: 'ignore'
+    });
 
     const prodUsersJsonPath = path.join(prodDataRoot, 'users.json');
     const isolatedUsersJsonPath = path.join(tmpRoot, 'users.json');
@@ -401,7 +405,7 @@ async function runTests() {
                         consultationType: 'Consulta Cardiología Sensible',
                         professionalName: 'Dr. Test Prof',
                         professionalSpecialty: 'Cardiología',
-                        date: '2026-11-20',
+                        date: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
                         time: '10:30'
                     }
                 }
