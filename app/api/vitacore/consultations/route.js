@@ -4,6 +4,7 @@ import prisma from '@/lib/db';
 import { getServerSession } from '@/lib/auth';
 import { authorizeVitacoreAccess, resolveVerifiedClinicalActor } from '@/lib/vitacore/permissions';
 import { logVitacoreAudit } from '@/lib/vitacore/audit';
+import { validateSpecialtyData } from '@/lib/vitacore/specialties';
 
 function parseJson(str, fallback = null) {
     if (!str) return fallback;
@@ -99,8 +100,14 @@ export async function POST(request) {
         }
         const actor = actorRes.actor;
 
-        const specialty = String(consultation.specialty || 'medicina_general').trim() || 'medicina_general';
-        const specialtySchemaVersion = String(consultation.specialtySchemaVersion || '1.0');
+        const specialty = String(consultation.specialty || 'medicina_general').trim().toLowerCase() || 'medicina_general';
+        const clinicCfg = await prisma.vitacoreClinicConfig.findUnique({ where: { userId: auth.tenantId } }).catch(() => null);
+        const customTemplates = clinicCfg?.customTemplatesJson ? parseJson(clinicCfg.customTemplatesJson, []) : [];
+        const specCheck = validateSpecialtyData(specialty, consultation.specialtyData ?? null, customTemplates);
+        if (!specCheck.valid) {
+            return NextResponse.json({ error: specCheck.error || 'Datos de especialidad inválidos' }, { status: 400 });
+        }
+        const specialtySchemaVersion = String(consultation.specialtySchemaVersion || specCheck.schemaVersion || '1.0');
         const now = new Date();
 
         const created = await prisma.consultation.create({
@@ -114,11 +121,9 @@ export async function POST(request) {
                 observations: String(consultation.observations || ''),
                 prescription: String(consultation.prescription || ''),
                 clinicalPlan: consultation.clinicalPlan ? String(consultation.clinicalPlan) : null,
-                specialty,
+                specialty: specCheck.specialty,
                 specialtySchemaVersion,
-                specialtyDataJson: consultation.specialtyData !== undefined && consultation.specialtyData !== null
-                    ? JSON.stringify(consultation.specialtyData)
-                    : null,
+                specialtyDataJson: specCheck.data !== null ? JSON.stringify(specCheck.data) : null,
                 vitalsJson: consultation.vitals !== undefined && consultation.vitals !== null
                     ? JSON.stringify(consultation.vitals)
                     : null,
