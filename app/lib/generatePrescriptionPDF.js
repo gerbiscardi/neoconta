@@ -18,11 +18,11 @@ export function generatePrescriptionPDF(prescription) {
     doc.setFont("helvetica", "bold");
     doc.setFontSize(16);
     doc.setTextColor(255, 255, 255);
-    doc.text("RECETA MÉDICA DIGITAL - VITACORE", margin, 14);
+    doc.text("INDICACIÓN / RECETA CLÍNICA INTERNA - VITACORE", margin, 14);
 
-    doc.setFontSize(9);
+    doc.setFontSize(8.5);
     doc.setFont("helvetica", "normal");
-    doc.text("Ley N° 27.553 de Receta Electrónica y Telemedicina", pageWidth - margin, 14, { align: "right" });
+    doc.text("Documento Clínico Interno (No Homologado REFEPS / Ley 27.553)", pageWidth - margin, 14, { align: "right" });
 
     // Professional Letterhead (Encabezado del Profesional)
     let currentY = 32;
@@ -172,11 +172,11 @@ export function generatePrescriptionPDF(prescription) {
     doc.setFontSize(7);
     doc.setFont("helvetica", "bold");
     doc.setTextColor(15, 118, 110);
-    doc.text("VERIFICACIÓN DE AUTENTICIDAD DE RECETA", margin + 32, qrY - 6);
+    doc.text("VERIFICACIÓN INTERNA DE INTEGRIDAD DE EMISIÓN", margin + 32, qrY - 6);
 
     doc.setFont("helvetica", "normal");
     doc.setTextColor(100, 116, 139);
-    doc.text(`Escanee el código QR para validar la firma y emisión en farmacia o ingrese a:`, margin + 32, qrY - 2);
+    doc.text(`Este QR y hash SHA-256 verifican emisión interna en Vitacore (NO equivale a receta homologada REFEPS):`, margin + 32, qrY - 2);
     doc.setTextColor(15, 118, 110);
     doc.text(validationUrl, margin + 32, qrY + 2);
 

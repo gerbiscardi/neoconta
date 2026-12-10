@@ -1,13 +1,13 @@
 import { NextResponse } from 'next/server';
 import fs from 'fs/promises';
-import path from 'path';
 import crypto from 'crypto';
 import prisma from '@/lib/db';
-import { getServerSession, authorizeTenantAccess, hashPassword, getUsersJsonPath } from '@/lib/auth';
+import { getServerSession, hashPassword, getUsersJsonPath } from '@/lib/auth';
 import { writeJsonAtomic } from '@/lib/dataPaths';
+import { authorizeVitacoreAccess } from '@/lib/vitacore/permissions';
+import { logVitacoreAudit } from '@/lib/vitacore/audit';
 
-const SUB_USER_ROLES = new Set(['vitacore-professional', 'vitacore-receptionist']);
-const ADMIN_ROLES = ['cliente', 'admin', 'user', 'owner'];
+const SUB_USER_ROLES = new Set(['vitacore-professional', 'vitacore-receptionist', 'vitacore-admin']);
 
 async function readUsersJson() {
     try {
@@ -29,22 +29,28 @@ function sanitizeSubUser(u) {
     return safeUser;
 }
 
-// GET: Retrieve all sub-users (professionals & receptionists) for a clinic without ever returning passwords
+function normalizeAssignedRole(role) {
+    if (role === 'vitacore-receptionist') return 'vitacore-receptionist';
+    if (role === 'vitacore-admin') return 'vitacore-admin';
+    return 'vitacore-professional';
+}
+
+// GET: Retrieve clinic team (professionals, receptionists, billing admins) merging Prisma User + VitacoreProfessionalProfile
 export async function GET(request) {
     try {
         const session = await getServerSession(request);
         const { searchParams } = new URL(request.url);
-        const auth = authorizeTenantAccess(session, searchParams.get('userId'));
+        const auth = authorizeVitacoreAccess(session, searchParams.get('userId'), 'team_read');
         if (!auth.authorized) {
             return NextResponse.json({ error: auth.error }, { status: auth.status });
         }
         const tenantId = auth.tenantId;
 
-        const [prismaSubs, jsonUsers] = await Promise.all([
+        const [prismaSubs, profiles, jsonUsers] = await Promise.all([
             prisma.user.findMany({
                 where: {
                     parentId: tenantId,
-                    role: { in: ['vitacore-professional', 'vitacore-receptionist'] }
+                    role: { in: Array.from(SUB_USER_ROLES) }
                 },
                 select: {
                     id: true,
@@ -56,9 +62,13 @@ export async function GET(request) {
                     createdAt: true
                 }
             }),
+            prisma.vitacoreProfessionalProfile.findMany({
+                where: { userId: tenantId }
+            }),
             readUsersJson()
         ]);
 
+        const profileMap = new Map(profiles.map(p => [p.accountId, p]));
         const jsonMap = new Map(
             jsonUsers
                 .filter(u => u.parentId === tenantId && SUB_USER_ROLES.has(u.role))
@@ -66,11 +76,23 @@ export async function GET(request) {
         );
 
         const merged = prismaSubs.map(p => {
+            const prof = profileMap.get(p.id) || {};
             const extra = jsonMap.get(p.id) || {};
             jsonMap.delete(p.id);
             return sanitizeSubUser({
                 ...extra,
-                ...p
+                ...prof,
+                ...p,
+                accountId: p.id,
+                specialty: prof.specialty ?? extra.specialty ?? (p.role === 'vitacore-receptionist' ? 'Recepción' : p.role === 'vitacore-admin' ? 'Administración' : 'medicina_general'),
+                matricula: prof.matricula ?? extra.matricula ?? '',
+                matriculaTipo: prof.matriculaTipo ?? 'MP',
+                matriculaJurisdiccion: prof.matriculaJurisdiccion ?? '',
+                matriculaVerified: prof.matriculaVerified === true,
+                canPrescribe: prof.canPrescribe !== undefined ? prof.canPrescribe : (p.role === 'vitacore-professional'),
+                canOrderStudies: prof.canOrderStudies !== undefined ? prof.canOrderStudies : (p.role === 'vitacore-professional'),
+                canSignClinicalNotes: prof.canSignClinicalNotes !== undefined ? prof.canSignClinicalNotes : (p.role === 'vitacore-professional'),
+                canManageBilling: prof.canManageBilling !== undefined ? prof.canManageBilling : (p.role === 'vitacore-admin' || p.role === 'vitacore-receptionist')
             });
         });
 
@@ -85,16 +107,14 @@ export async function GET(request) {
     }
 }
 
-// POST: Add a new professional or receptionist with bcrypt hashing + Prisma sync
+// POST: Create professional, receptionist, or admin with bcrypt + authoritative VitacoreProfessionalProfile + atomic compensation
 export async function POST(request) {
     try {
         const session = await getServerSession(request);
         const body = await request.json();
         const { userId: requestedUserId, professional } = body || {};
 
-        const auth = authorizeTenantAccess(session, requestedUserId, {
-            allowedRoles: ADMIN_ROLES
-        });
+        const auth = authorizeVitacoreAccess(session, requestedUserId, 'team_manage');
         if (!auth.authorized) {
             return NextResponse.json({ error: auth.error }, { status: auth.status });
         }
@@ -103,13 +123,12 @@ export async function POST(request) {
         if (!professional || !String(professional.nombre || '').trim() || !String(professional.email || '').trim() || !professional.password) {
             return NextResponse.json({ error: 'Faltan datos requeridos (nombre, email, password)' }, { status: 400 });
         }
-
         if (String(professional.password).length < 6) {
             return NextResponse.json({ error: 'La contraseña debe tener al menos 6 caracteres' }, { status: 400 });
         }
 
         const cleanEmail = String(professional.email).trim().toLowerCase();
-        const assignedRole = professional.role === 'vitacore-receptionist' ? 'vitacore-receptionist' : 'vitacore-professional';
+        const assignedRole = normalizeAssignedRole(professional.role);
 
         const [existingPrisma, usersJson] = await Promise.all([
             prisma.user.findUnique({ where: { email: cleanEmail } }),
@@ -121,13 +140,21 @@ export async function POST(request) {
         }
 
         const hashedPassword = await hashPassword(String(professional.password));
-        const newId = `${assignedRole === 'vitacore-receptionist' ? 'recep_' : 'prof_'}${crypto.randomBytes(6).toString('hex')}`;
+        const prefix = assignedRole === 'vitacore-receptionist' ? 'recep_' : assignedRole === 'vitacore-admin' ? 'vadm_' : 'prof_';
+        const newId = `${prefix}${crypto.randomBytes(6).toString('hex')}`;
         const createdAt = new Date().toISOString();
+        const cleanNombre = String(professional.nombre).trim();
+        const isClinical = assignedRole === 'vitacore-professional';
+
+        const specialty = isClinical
+            ? String(professional.specialty || 'medicina_general').trim()
+            : assignedRole === 'vitacore-admin' ? 'Administración / Caja' : 'Recepción / Secretaría';
+        const matricula = isClinical ? String(professional.matricula || '').trim() : '';
 
         await prisma.user.create({
             data: {
                 id: newId,
-                nombre: String(professional.nombre).trim(),
+                nombre: cleanNombre,
                 email: cleanEmail,
                 password: hashedPassword,
                 role: assignedRole,
@@ -137,17 +164,47 @@ export async function POST(request) {
             }
         });
 
+        await prisma.vitacoreProfessionalProfile.create({
+            data: {
+                userId: tenantId,
+                accountId: newId,
+                role: assignedRole,
+                nombre: cleanNombre,
+                email: cleanEmail,
+                specialty,
+                matricula: matricula || null,
+                matriculaTipo: String(professional.matriculaTipo || 'MP'),
+                matriculaJurisdiccion: professional.matriculaJurisdiccion ? String(professional.matriculaJurisdiccion).trim() : null,
+                matriculaVerified: Boolean(professional.matriculaVerified && matricula),
+                canPrescribe: isClinical ? professional.canPrescribe !== false : false,
+                canOrderStudies: isClinical ? professional.canOrderStudies !== false : false,
+                canSignClinicalNotes: isClinical ? professional.canSignClinicalNotes !== false : false,
+                canManageBilling: assignedRole === 'vitacore-admin' || (assignedRole === 'vitacore-receptionist' && professional.canManageBilling !== false),
+                cuit: professional.cuit ? String(professional.cuit).trim() : null,
+                signatureUrl: professional.signature || null,
+                status: 'active'
+            }
+        });
+
         const newSubUser = {
             id: newId,
-            nombre: String(professional.nombre).trim(),
+            accountId: newId,
+            nombre: cleanNombre,
             email: cleanEmail,
             password: hashedPassword,
             tipoUsuario: 'administrativo',
             role: assignedRole,
             parentId: tenantId,
             status: 'active',
-            specialty: assignedRole === 'vitacore-receptionist' ? 'Recepción / Secretaría' : String(professional.specialty || ''),
-            matricula: String(professional.matricula || ''),
+            specialty,
+            matricula,
+            matriculaTipo: String(professional.matriculaTipo || 'MP'),
+            matriculaJurisdiccion: String(professional.matriculaJurisdiccion || ''),
+            matriculaVerified: Boolean(professional.matriculaVerified && matricula),
+            canPrescribe: isClinical ? professional.canPrescribe !== false : false,
+            canOrderStudies: isClinical ? professional.canOrderStudies !== false : false,
+            canSignClinicalNotes: isClinical ? professional.canSignClinicalNotes !== false : false,
+            canManageBilling: assignedRole === 'vitacore-admin' || assignedRole === 'vitacore-receptionist',
             createdAt
         };
 
@@ -156,9 +213,20 @@ export async function POST(request) {
             await writeUsersJson(usersJson);
         } catch (jsonErr) {
             console.error('Error writing users.json in /api/vitacore/professionals POST, rolling back Prisma:', jsonErr);
+            await prisma.vitacoreProfessionalProfile.deleteMany({ where: { accountId: newId } }).catch(() => {});
             await prisma.user.delete({ where: { id: newId } }).catch(() => {});
             return NextResponse.json({ error: 'Error al persistir usuario en almacenamiento secundario; se revirtió la operación.' }, { status: 500 });
         }
+
+        await logVitacoreAudit({
+            tenantId,
+            session,
+            action: 'team.member_create',
+            entityType: 'professional',
+            entityId: newId,
+            details: { role: assignedRole, specialty, matricula: matricula || null },
+            request
+        });
 
         return NextResponse.json({ success: true, professional: sanitizeSubUser(newSubUser) }, { status: 201 });
     } catch (error) {
@@ -167,16 +235,14 @@ export async function POST(request) {
     }
 }
 
-// PUT: Update professional or receptionist details (hashes password when updated)
+// PUT: Update professional/receptionist/admin details, permissions, and profile with Prisma+JSON compensation
 export async function PUT(request) {
     try {
         const session = await getServerSession(request);
         const body = await request.json();
         const { userId: requestedUserId, professionalId, updatedData } = body || {};
 
-        const auth = authorizeTenantAccess(session, requestedUserId, {
-            allowedRoles: ADMIN_ROLES
-        });
+        const auth = authorizeVitacoreAccess(session, requestedUserId, 'team_manage');
         if (!auth.authorized) {
             return NextResponse.json({ error: auth.error }, { status: auth.status });
         }
@@ -191,7 +257,10 @@ export async function PUT(request) {
             u => u.id === professionalId && u.parentId === tenantId && SUB_USER_ROLES.has(u.role)
         );
         const existingPrisma = await prisma.user.findFirst({
-            where: { id: String(professionalId), parentId: tenantId, role: { in: ['vitacore-professional', 'vitacore-receptionist'] } }
+            where: { id: String(professionalId), parentId: tenantId, role: { in: Array.from(SUB_USER_ROLES) } }
+        });
+        const existingProfile = await prisma.vitacoreProfessionalProfile.findUnique({
+            where: { accountId: String(professionalId) }
         });
 
         if (index === -1 && !existingPrisma) {
@@ -219,12 +288,12 @@ export async function PUT(request) {
             nextPasswordHash = await hashPassword(String(updatedData.password));
         }
 
-        const nextRole = updatedData.role === 'vitacore-receptionist'
-            ? 'vitacore-receptionist'
-            : (updatedData.role === 'vitacore-professional'
-                ? 'vitacore-professional'
-                : (existingPrisma?.role || usersJson[index]?.role));
+        const nextRole = updatedData.role
+            ? normalizeAssignedRole(updatedData.role)
+            : (existingPrisma?.role || usersJson[index]?.role);
         const nextNombre = updatedData.nombre ? String(updatedData.nombre).trim() : (existingPrisma?.nombre || usersJson[index]?.nombre);
+        const nextStatus = updatedData.status === 'inactive' ? 'inactive' : (updatedData.status === 'active' ? 'active' : (existingPrisma?.status || 'active'));
+        const isClinical = nextRole === 'vitacore-professional';
 
         if (existingPrisma) {
             await prisma.user.update({
@@ -233,7 +302,8 @@ export async function PUT(request) {
                     nombre: nextNombre,
                     email: nextEmail,
                     password: nextPasswordHash,
-                    role: nextRole
+                    role: nextRole,
+                    status: nextStatus
                 }
             });
         } else {
@@ -245,30 +315,51 @@ export async function PUT(request) {
                     password: nextPasswordHash,
                     role: nextRole,
                     parentId: tenantId,
-                    status: 'active',
+                    status: nextStatus,
                     mustChangePassword: false
                 }
             });
         }
 
+        const nextProfileData = {
+            userId: tenantId,
+            accountId: String(professionalId),
+            role: nextRole,
+            nombre: nextNombre,
+            email: nextEmail,
+            specialty: updatedData.specialty !== undefined ? String(updatedData.specialty) : (existingProfile?.specialty ?? usersJson[index]?.specialty ?? ''),
+            matricula: isClinical ? (updatedData.matricula !== undefined ? String(updatedData.matricula).trim() : (existingProfile?.matricula ?? usersJson[index]?.matricula ?? '')) : '',
+            matriculaTipo: updatedData.matriculaTipo ?? existingProfile?.matriculaTipo ?? 'MP',
+            matriculaJurisdiccion: updatedData.matriculaJurisdiccion ?? existingProfile?.matriculaJurisdiccion ?? null,
+            matriculaVerified: updatedData.matriculaVerified !== undefined ? Boolean(updatedData.matriculaVerified) : (existingProfile?.matriculaVerified ?? false),
+            canPrescribe: isClinical ? (updatedData.canPrescribe !== undefined ? Boolean(updatedData.canPrescribe) : (existingProfile?.canPrescribe ?? true)) : false,
+            canOrderStudies: isClinical ? (updatedData.canOrderStudies !== undefined ? Boolean(updatedData.canOrderStudies) : (existingProfile?.canOrderStudies ?? true)) : false,
+            canSignClinicalNotes: isClinical ? (updatedData.canSignClinicalNotes !== undefined ? Boolean(updatedData.canSignClinicalNotes) : (existingProfile?.canSignClinicalNotes ?? true)) : false,
+            canManageBilling: updatedData.canManageBilling !== undefined
+                ? Boolean(updatedData.canManageBilling)
+                : (existingProfile?.canManageBilling ?? (nextRole === 'vitacore-admin' || nextRole === 'vitacore-receptionist')),
+            cuit: updatedData.cuit ?? existingProfile?.cuit ?? null,
+            signatureUrl: updatedData.signature ?? existingProfile?.signatureUrl ?? null,
+            status: nextStatus
+        };
+
+        await prisma.vitacoreProfessionalProfile.upsert({
+            where: { accountId: String(professionalId) },
+            create: nextProfileData,
+            update: nextProfileData
+        });
+
         const baseJson = index !== -1 ? usersJson[index] : { id: String(professionalId), parentId: tenantId };
         const updatedRecord = {
             ...baseJson,
-            nombre: nextNombre,
-            email: nextEmail,
-            password: nextPasswordHash,
-            role: nextRole,
-            specialty: updatedData.specialty ?? baseJson.specialty ?? '',
-            matricula: updatedData.matricula ?? baseJson.matricula ?? '',
-            cuit: updatedData.cuit ?? baseJson.cuit,
-            signature: updatedData.signature ?? baseJson.signature
+            ...nextProfileData,
+            id: String(professionalId),
+            password: nextPasswordHash
         };
 
-        if (index !== -1) {
-            usersJson[index] = updatedRecord;
-        } else {
-            usersJson.push(updatedRecord);
-        }
+        if (index !== -1) usersJson[index] = updatedRecord;
+        else usersJson.push(updatedRecord);
+
         try {
             await writeUsersJson(usersJson);
         } catch (jsonErr) {
@@ -280,14 +371,40 @@ export async function PUT(request) {
                         nombre: existingPrisma.nombre,
                         email: existingPrisma.email,
                         password: existingPrisma.password,
-                        role: existingPrisma.role
+                        role: existingPrisma.role,
+                        status: existingPrisma.status
                     }
                 }).catch(() => {});
             } else {
                 await prisma.user.delete({ where: { id: String(professionalId) } }).catch(() => {});
             }
+            if (existingProfile) {
+                await prisma.vitacoreProfessionalProfile.update({
+                    where: { accountId: String(professionalId) },
+                    data: {
+                        nombre: existingProfile.nombre,
+                        email: existingProfile.email,
+                        role: existingProfile.role,
+                        specialty: existingProfile.specialty,
+                        matricula: existingProfile.matricula,
+                        status: existingProfile.status
+                    }
+                }).catch(() => {});
+            } else {
+                await prisma.vitacoreProfessionalProfile.deleteMany({ where: { accountId: String(professionalId) } }).catch(() => {});
+            }
             return NextResponse.json({ error: 'Error al persistir actualización; se revirtió la operación.' }, { status: 500 });
         }
+
+        await logVitacoreAudit({
+            tenantId,
+            session,
+            action: 'team.member_update',
+            entityType: 'professional',
+            entityId: String(professionalId),
+            details: { role: nextRole, status: nextStatus, canPrescribe: nextProfileData.canPrescribe },
+            request
+        });
 
         return NextResponse.json({ success: true, professional: sanitizeSubUser(updatedRecord) });
     } catch (error) {
@@ -296,14 +413,12 @@ export async function PUT(request) {
     }
 }
 
-// DELETE: Delete a professional or receptionist
+// DELETE: Remove a team sub-account with compensation
 export async function DELETE(request) {
     try {
         const session = await getServerSession(request);
         const { searchParams } = new URL(request.url);
-        const auth = authorizeTenantAccess(session, searchParams.get('userId'), {
-            allowedRoles: ADMIN_ROLES
-        });
+        const auth = authorizeVitacoreAccess(session, searchParams.get('userId'), 'team_manage');
         if (!auth.authorized) {
             return NextResponse.json({ error: auth.error }, { status: auth.status });
         }
@@ -315,7 +430,10 @@ export async function DELETE(request) {
         }
 
         const existingPrisma = await prisma.user.findFirst({
-            where: { id: String(professionalId), parentId: tenantId, role: { in: ['vitacore-professional', 'vitacore-receptionist'] } }
+            where: { id: String(professionalId), parentId: tenantId, role: { in: Array.from(SUB_USER_ROLES) } }
+        });
+        const existingProfile = await prisma.vitacoreProfessionalProfile.findUnique({
+            where: { accountId: String(professionalId) }
         });
         const usersJson = await readUsersJson();
         const index = usersJson.findIndex(
@@ -326,6 +444,9 @@ export async function DELETE(request) {
             return NextResponse.json({ error: 'Usuario no encontrado' }, { status: 404 });
         }
 
+        if (existingProfile) {
+            await prisma.vitacoreProfessionalProfile.delete({ where: { accountId: String(professionalId) } });
+        }
         if (existingPrisma) {
             await prisma.user.delete({ where: { id: existingPrisma.id } });
         }
@@ -349,9 +470,21 @@ export async function DELETE(request) {
                         }
                     }).catch(() => {});
                 }
+                if (existingProfile) {
+                    await prisma.vitacoreProfessionalProfile.create({ data: existingProfile }).catch(() => {});
+                }
                 return NextResponse.json({ error: 'Error al eliminar usuario en almacenamiento secundario; se revirtió la operación.' }, { status: 500 });
             }
         }
+
+        await logVitacoreAudit({
+            tenantId,
+            session,
+            action: 'team.member_delete',
+            entityType: 'professional',
+            entityId: String(professionalId),
+            request
+        });
 
         return NextResponse.json({ success: true, message: 'Usuario eliminado de la base de datos' });
     } catch (error) {

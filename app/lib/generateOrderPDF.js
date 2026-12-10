@@ -18,11 +18,11 @@ export function generateOrderPDF(order) {
     doc.setFont("helvetica", "bold");
     doc.setFontSize(15);
     doc.setTextColor(255, 255, 255);
-    doc.text("ORDEN MÉDICA DE ESTUDIOS Y LABORATORIO - VITACORE", margin, 14);
+    doc.text("ORDEN CLÍNICA INTERNA DE ESTUDIOS - VITACORE", margin, 14);
 
     doc.setFontSize(8.5);
     doc.setFont("helvetica", "normal");
-    doc.text("Solicitud Sanitaria Oficial con Validez Ley 27.553", pageWidth - margin, 14, { align: "right" });
+    doc.text("Documento Clínico Interno (Sin Homologación Externa)", pageWidth - margin, 14, { align: "right" });
 
     // Professional Letterhead
     let currentY = 32;
@@ -173,11 +173,11 @@ export function generateOrderPDF(order) {
     doc.setFontSize(7);
     doc.setFont("helvetica", "bold");
     doc.setTextColor(14, 116, 144);
-    doc.text("VERIFICACIÓN DE AUTENTICIDAD DE ORDEN MÉDICA", margin + 32, qrY - 6);
+    doc.text("VERIFICACIÓN INTERNA DE INTEGRIDAD DE ORDEN", margin + 32, qrY - 6);
 
     doc.setFont("helvetica", "normal");
     doc.setTextColor(100, 116, 139);
-    doc.text(`Escanee el código QR para validar la firma y emisión en centro médico/laboratorio:`, margin + 32, qrY - 2);
+    doc.text(`Este QR y hash SHA-256 acreditan emisión interna en Vitacore (no sustituye homologación oficial):`, margin + 32, qrY - 2);
     doc.setTextColor(14, 116, 144);
     doc.text(validationUrl, margin + 32, qrY + 2);
 

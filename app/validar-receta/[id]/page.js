@@ -64,7 +64,7 @@ export default function ValidarRecetaPage({ params }) {
                         </div>
                         <div>
                             <h1 className="text-xl font-extrabold tracking-tight">NeoConta Vitacore</h1>
-                            <p className="text-xs text-teal-100 font-medium">Sistema de Validación Legal de Receta Digital (Ley 27.553)</p>
+                            <p className="text-xs text-teal-100 font-medium">Verificación Interna de Documentos Clínicos Emitidos (No Homologado REFEPS)</p>
                         </div>
                     </div>
                 </div>
