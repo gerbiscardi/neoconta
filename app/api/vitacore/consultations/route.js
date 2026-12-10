@@ -188,7 +188,7 @@ export async function PUT(request) {
     try {
         const session = await getServerSession(request);
         const body = await request.json();
-        const { userId, patientId, consultationId, updatedData, action, addendum } = body || {};
+        const { userId, patientId, consultationId, updatedData, action, addendum, isSuplencia, suplenciaReason } = body || {};
 
         const auth = authorizeVitacoreAccess(session, userId, 'clinical_write');
         if (!auth.authorized) {
@@ -222,6 +222,26 @@ export async function PUT(request) {
         }
         const actor = actorRes.actor;
 
+        // Enforce strict clinical authorship ownership + explicit auditable suplencia rules
+        const originalAuthorId = existing.authorUserId || existing.professionalId || null;
+        const isOwnRecord = !originalAuthorId || String(actor.id) === String(originalAuthorId);
+        const cleanSuplenciaReason = String(suplenciaReason || addendum?.suplenciaReason || updatedData?.suplenciaReason || '').trim();
+        const wantsSuplencia = isSuplencia === true || addendum?.isSuplencia === true || updatedData?.isSuplencia === true;
+
+        if (!isOwnRecord) {
+            if (!actor.canCoverOtherProfessionals) {
+                return NextResponse.json({
+                    error: 'Autoría clínica protegida: no poseés permiso específico de suplencia para intervenir sobre evoluciones de otro profesional.'
+                }, { status: 403 });
+            }
+            if (!wantsSuplencia || cleanSuplenciaReason.length < 5) {
+                return NextResponse.json({
+                    error: 'Para operar sobre una evolución clínica de otro profesional debés declarar explícitamente una suplencia/rectificación (isSuplencia: true) e indicar un motivo auditable (mínimo 5 caracteres).',
+                    requiresSuplenciaDeclaration: true
+                }, { status: 403 });
+            }
+        }
+
         // Branch 1: Append immutable addendum (allowed on closed consultations; preserves original record untouched)
         if (action === 'add_addendum') {
             const text = String(addendum?.text || updatedData?.addendumText || '').trim();
@@ -237,6 +257,9 @@ export async function PUT(request) {
                 authorName: actor.nombre,
                 authorSpecialty: actor.specialty,
                 authorMatricula: actor.matricula || null,
+                isSuplencia: !isOwnRecord,
+                suplenciaReason: !isOwnRecord ? cleanSuplenciaReason : null,
+                originalAuthorId,
                 createdAt: new Date().toISOString()
             };
             const nextAddenda = [...currentAddenda, newAddendum];
@@ -251,11 +274,17 @@ export async function PUT(request) {
             await logVitacoreAudit({
                 tenantId: auth.tenantId,
                 session,
-                action: 'consultation.add_addendum',
+                action: !isOwnRecord ? 'consultation.suplencia_addendum' : 'consultation.add_addendum',
                 entityType: 'consultation',
                 entityId: existing.id,
                 patientId: existing.patientId,
-                details: { addendumId: newAddendum.id, type: newAddendum.type },
+                details: {
+                    addendumId: newAddendum.id,
+                    type: newAddendum.type,
+                    isSuplencia: !isOwnRecord,
+                    suplenciaReason: !isOwnRecord ? cleanSuplenciaReason : null,
+                    originalAuthorId
+                },
                 request
             });
 
@@ -268,9 +297,8 @@ export async function PUT(request) {
 
         // Branch 2: Closed consultation immutability guard
         if (existing.status === 'cerrada') {
-            // Only allow toggling bookmark flag (`isImportant`) without mutating clinical content
             const incomingKeys = Object.keys(updatedData || {});
-            const isOnlyBookmarkToggle = incomingKeys.length === 1 && incomingKeys[0] === 'isImportant';
+            const isOnlyBookmarkToggle = isOwnRecord && incomingKeys.length === 1 && incomingKeys[0] === 'isImportant';
             if (!isOnlyBookmarkToggle) {
                 return NextResponse.json({
                     error: 'Una evolución clínica cerrada es inmutable y conserva sus registros originales. Para rectificar o ampliar información, registrá una adenda clínica.',
@@ -285,13 +313,17 @@ export async function PUT(request) {
             return NextResponse.json({ success: true, consultation: hydrateConsultation(updated) });
         }
 
-        // Branch 3: Draft edit with full immutable version snapshot (and optional closing)
+        // Branch 3: Draft edit with full immutable version snapshot (and optional closing) — preserves original author!
         const history = parseJson(existing.versionHistoryJson, []);
         history.push({
             version: existing.version,
             savedAt: new Date().toISOString(),
             editedBy: actor.id,
             editedByName: actor.nombre,
+            editedByMatricula: actor.matricula || null,
+            isSuplencia: !isOwnRecord,
+            suplenciaReason: !isOwnRecord ? cleanSuplenciaReason : null,
+            originalAuthorId,
             snapshot: {
                 date: existing.date,
                 reason: existing.reason,
@@ -332,6 +364,8 @@ export async function PUT(request) {
                 closedAt: shouldClose ? now : existing.closedAt,
                 closedBy: shouldClose ? actor.id : existing.closedBy,
                 closedByName: shouldClose ? actor.nombre : existing.closedByName,
+                suplenciaBy: !isOwnRecord ? actor.id : existing.suplenciaBy,
+                suplenciaReason: !isOwnRecord ? cleanSuplenciaReason : existing.suplenciaReason,
                 aiAssisted: updatedData?.aiAssisted !== undefined ? Boolean(updatedData.aiAssisted) : existing.aiAssisted,
                 aiApprovedBy: updatedData?.aiApproved === true ? actor.id : existing.aiApprovedBy,
                 aiApprovedAt: updatedData?.aiApproved === true ? now : existing.aiApprovedAt
@@ -341,11 +375,19 @@ export async function PUT(request) {
         await logVitacoreAudit({
             tenantId: auth.tenantId,
             session,
-            action: shouldClose ? 'consultation.close' : 'consultation.update_draft',
+            action: !isOwnRecord
+                ? (shouldClose ? 'consultation.suplencia_close' : 'consultation.suplencia_edit')
+                : (shouldClose ? 'consultation.close' : 'consultation.update_draft'),
             entityType: 'consultation',
             entityId: existing.id,
             patientId: existing.patientId,
-            details: { version: updated.version, status: updated.status },
+            details: {
+                version: updated.version,
+                status: updated.status,
+                isSuplencia: !isOwnRecord,
+                suplenciaReason: !isOwnRecord ? cleanSuplenciaReason : null,
+                originalAuthorId
+            },
             request
         });
 
@@ -359,7 +401,7 @@ export async function PUT(request) {
     }
 }
 
-// DELETE: Logical annulment ONLY (NEVER physically deletes clinical records)
+// DELETE: Logical annulment ONLY (NEVER physically deletes clinical records; enforces authorship + suplencia permission)
 export async function DELETE(request) {
     try {
         const session = await getServerSession(request);
@@ -371,7 +413,8 @@ export async function DELETE(request) {
 
         const patientId = searchParams.get('patientId');
         const consultationId = searchParams.get('consultationId');
-        const reason = searchParams.get('reason') || 'Registro anulado por error de carga';
+        const rawReason = String(searchParams.get('reason') || '').trim();
+        const isSuplenciaParam = searchParams.get('suplencia') === 'true';
 
         if (!consultationId) {
             return NextResponse.json({ error: 'consultationId es requerido' }, { status: 400 });
@@ -388,25 +431,55 @@ export async function DELETE(request) {
             return NextResponse.json({ error: 'Consulta no encontrada en esta organización' }, { status: 404 });
         }
 
+        const actorRes = await resolveVerifiedClinicalActor(session, auth.tenantId);
+        if (!actorRes.ok) {
+            return NextResponse.json({ error: actorRes.error }, { status: actorRes.status });
+        }
+        const actor = actorRes.actor;
+
+        const originalAuthorId = existing.authorUserId || existing.professionalId || null;
+        const isOwnRecord = !originalAuthorId || String(actor.id) === String(originalAuthorId);
+
+        if (!isOwnRecord) {
+            if (!actor.canCoverOtherProfessionals) {
+                return NextResponse.json({
+                    error: 'No podés anular una evolución clínica perteneciente a otro profesional sin habilitación específica de suplencia.'
+                }, { status: 403 });
+            }
+            if (!isSuplenciaParam || rawReason.length < 5) {
+                return NextResponse.json({
+                    error: 'Anular una evolución de otro profesional requiere confirmación explícita de suplencia (suplencia=true) y motivo auditable (mínimo 5 caracteres).'
+                }, { status: 403 });
+            }
+        }
+
+        const reason = rawReason || 'Registro anulado por el autor';
+
         const annulled = await prisma.consultation.update({
             where: { id: existing.id },
             data: {
                 status: 'anulada',
                 isError: true,
                 annulledAt: new Date(),
-                annulledBy: session.id,
-                annulledReason: String(reason).slice(0, 300)
+                annulledBy: actor.id,
+                annulledReason: reason.slice(0, 300),
+                ...(!isOwnRecord ? { suplenciaBy: actor.id, suplenciaReason: reason.slice(0, 300) } : {})
             }
         });
 
         await logVitacoreAudit({
             tenantId: auth.tenantId,
             session,
-            action: 'consultation.annul',
+            action: !isOwnRecord ? 'consultation.suplencia_annul' : 'consultation.annul',
             entityType: 'consultation',
             entityId: existing.id,
             patientId: existing.patientId,
-            details: { reason: annulled.annulledReason, preservationMode: 'logical_annulment' },
+            details: {
+                reason: annulled.annulledReason,
+                preservationMode: 'logical_annulment',
+                isSuplencia: !isOwnRecord,
+                originalAuthorId
+            },
             request
         });
 

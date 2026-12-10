@@ -59,6 +59,10 @@ function AdministracionContent() {
     const [payTarget, setPayTarget] = useState(null);
     const [payForm, setPayForm] = useState({ amount: "", method: "Efectivo", payerType: "paciente", reference: "" });
 
+    // Coverage Assignment Modal (for pendiente_determinar)
+    const [coverageTarget, setCoverageTarget] = useState(null);
+    const [coverageForm, setCoverageForm] = useState({ coverageType: "mixto", obraSocial: "", coverageAmount: "", patientCopay: "" });
+
     // ARCA Invoice Modal (reuses NeoConta Gestión ARCA engine!)
     const [invoiceTarget, setInvoiceTarget] = useState(null);
 
@@ -216,10 +220,40 @@ function AdministracionContent() {
         await loadAll(currentUser);
     };
 
+    const handleAssignCoverage = async (e) => {
+        e.preventDefault();
+        if (!coverageTarget) return;
+        setError("");
+        const res = await fetch("/api/vitacore/billing", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                userId: tenantId,
+                recordId: coverageTarget.id,
+                action: "assign_coverage",
+                coverage: {
+                    coverageType: coverageForm.coverageType,
+                    obraSocial: coverageForm.obraSocial,
+                    coverageAmount: coverageForm.coverageAmount !== "" ? Number(coverageForm.coverageAmount) : undefined,
+                    patientCopay: coverageForm.patientCopay !== "" ? Number(coverageForm.patientCopay) : undefined
+                }
+            })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+            setError(data.error || "No se pudo asignar la cobertura.");
+            return;
+        }
+        setCoverageTarget(null);
+        setNotice("Cobertura y copago asignados explícitamente.");
+        await loadAll(currentUser);
+    };
+
     const handleLinkArcaInvoice = async (arcaResult) => {
         if (!invoiceTarget || !arcaResult?.cae) return;
+        setError("");
         const cbteNum = arcaResult.cbteNro ? `00001-${String(arcaResult.cbteNro).padStart(8, "0")}` : "";
-        await fetch("/api/vitacore/billing", {
+        const res = await fetch("/api/vitacore/billing", {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -232,7 +266,13 @@ function AdministracionContent() {
                 }
             })
         });
-        setNotice(`Comprobante ARCA (CAE ${arcaResult.cae}) vinculado correctamente.`);
+        const data = await res.json();
+        if (!res.ok) {
+            setError(data.error || "El comprobante no pudo verificarse y quedó pendiente de conciliación.");
+            await loadAll(currentUser);
+            return;
+        }
+        setNotice(`Comprobante ARCA (CAE ${arcaResult.cae}) verificado y vinculado correctamente.`);
         await loadAll(currentUser);
     };
 
@@ -344,7 +384,11 @@ function AdministracionContent() {
                                         <div className="text-[11px] text-slate-500">{r.serviceName} {r.professionalName ? `· ${r.professionalName}` : ""}</div>
                                     </td>
                                     <td className="px-4 py-3">
-                                        <span className="capitalize font-semibold">{r.coverageType.replace("_", " ")}</span>
+                                        {r.coverageStatus === "pendiente_determinar" || r.coverageType === "pendiente_determinar" ? (
+                                            <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">Pendiente determinar</span>
+                                        ) : (
+                                            <span className="capitalize font-semibold">{r.coverageType.replace("_", " ")}</span>
+                                        )}
                                         {r.obraSocial && <div className="text-[11px] text-slate-500">{r.obraSocial}</div>}
                                     </td>
                                     <td className="px-4 py-3 text-right font-mono font-bold">{fmt(r.totalAmount)}</td>
@@ -353,13 +397,32 @@ function AdministracionContent() {
                                     <td className="px-4 py-3">
                                         {r.invoiceStatus === "facturado_arca" ? (
                                             <span className="px-2 py-0.5 rounded-full bg-blue-100 text-blue-700 font-mono text-[10px] font-bold">CAE {r.invoiceCae}</span>
+                                        ) : r.invoiceStatus === "pendiente_conciliacion" ? (
+                                            <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold" title={r.reconciliationNote || ""}>Pend. conciliación</span>
                                         ) : (
                                             <span className="text-[11px] text-slate-400">Sin facturar</span>
                                         )}
                                     </td>
                                     <td className="px-4 py-3 text-right">
                                         <div className="inline-flex gap-1.5">
-                                            {r.balanceAmount > 0 && r.paymentStatus !== "anulado" && (
+                                            {(r.coverageStatus === "pendiente_determinar" || r.coverageType === "pendiente_determinar") && r.paymentStatus !== "anulado" && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setCoverageTarget(r);
+                                                        setCoverageForm({
+                                                            coverageType: "mixto",
+                                                            obraSocial: r.obraSocial || "",
+                                                            coverageAmount: "",
+                                                            patientCopay: ""
+                                                        });
+                                                    }}
+                                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 text-white font-bold text-[11px]"
+                                                >
+                                                    Asignar cobertura
+                                                </button>
+                                            )}
+                                            {r.balanceAmount > 0 && r.paymentStatus !== "anulado" && r.coverageStatus !== "pendiente_determinar" && r.coverageType !== "pendiente_determinar" && (
                                                 <button
                                                     type="button"
                                                     onClick={() => {
@@ -514,6 +577,13 @@ function AdministracionContent() {
                             </select>
                             <input type="number" min={1} required value={chargeForm.totalAmount} onChange={e => setChargeForm(p => ({ ...p, totalAmount: e.target.value }))} placeholder="Importe total ($)" className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-bold" />
                         </div>
+                        {chargeForm.coverageType === "mixto" && (
+                            <div className="grid grid-cols-2 gap-2.5 p-2.5 rounded-xl bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/50">
+                                <input type="number" min={0} step="0.01" value={chargeForm.coverageAmount} onChange={e => setChargeForm(p => ({ ...p, coverageAmount: e.target.value }))} placeholder="Monto Obra Social ($)" className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" />
+                                <input type="number" min={0} step="0.01" value={chargeForm.patientCopay} onChange={e => setChargeForm(p => ({ ...p, patientCopay: e.target.value }))} placeholder="Copago Paciente ($)" className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800" />
+                                <p className="col-span-2 text-[10px] text-amber-800 dark:text-amber-200">Si no hay convenio configurado ni importes explícitos, quedará marcado como <strong>pendiente de determinar</strong> (sin reparto automático).</p>
+                            </div>
+                        )}
                         <div className="grid grid-cols-2 gap-2.5">
                             <input type="number" min={0} value={chargeForm.initialPayAmount} onChange={e => setChargeForm(p => ({ ...p, initialPayAmount: e.target.value }))} placeholder="Cobro en el acto (opcional $)" className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800" />
                             <select value={chargeForm.initialPayMethod} onChange={e => setChargeForm(p => ({ ...p, initialPayMethod: e.target.value }))} className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
@@ -550,6 +620,37 @@ function AdministracionContent() {
                         <div className="flex justify-end gap-2">
                             <button type="button" onClick={() => setPayTarget(null)} className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 font-bold">Cancelar</button>
                             <button type="submit" className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold">Confirmar Cobro</button>
+                        </div>
+                    </form>
+                </div>
+            )}
+
+            {/* Assign Explicit Coverage Modal */}
+            {coverageTarget && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+                    <div onClick={() => setCoverageTarget(null)} className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
+                    <form onSubmit={handleAssignCoverage} className="relative z-10 w-full max-w-md bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-2xl space-y-3">
+                        <div className="flex items-center justify-between">
+                            <h3 className="text-sm font-extrabold">Asignar Cobertura — Total {fmt(coverageTarget.totalAmount)}</h3>
+                            <button type="button" onClick={() => setCoverageTarget(null)}><X className="h-4 w-4" /></button>
+                        </div>
+                        <select value={coverageForm.coverageType} onChange={e => setCoverageForm(p => ({ ...p, coverageType: e.target.value }))} className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                            <option value="particular">Particular (100% paciente)</option>
+                            <option value="obra_social">Obra Social (100% cobertura)</option>
+                            <option value="mixto">Mixto (indicar montos exactos)</option>
+                        </select>
+                        {coverageForm.coverageType !== "particular" && (
+                            <input type="text" value={coverageForm.obraSocial} onChange={e => setCoverageForm(p => ({ ...p, obraSocial: e.target.value }))} placeholder="Obra Social / Prepaga" className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800" />
+                        )}
+                        {coverageForm.coverageType === "mixto" && (
+                            <div className="grid grid-cols-2 gap-2">
+                                <input type="number" required min={0} step="0.01" value={coverageForm.coverageAmount} onChange={e => setCoverageForm(p => ({ ...p, coverageAmount: e.target.value }))} placeholder="Cobertura OS ($)" className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800" />
+                                <input type="number" required min={0} step="0.01" value={coverageForm.patientCopay} onChange={e => setCoverageForm(p => ({ ...p, patientCopay: e.target.value }))} placeholder="Copago Paciente ($)" className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800" />
+                            </div>
+                        )}
+                        <div className="flex justify-end gap-2">
+                            <button type="button" onClick={() => setCoverageTarget(null)} className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 font-bold">Cancelar</button>
+                            <button type="submit" className="px-4 py-2 rounded-xl bg-amber-600 text-white font-bold">Guardar Cobertura</button>
                         </div>
                     </form>
                 </div>

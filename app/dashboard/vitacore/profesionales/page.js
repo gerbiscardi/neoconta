@@ -58,6 +58,7 @@ export default function TeamAndConfigPage() {
         canPrescribe: true,
         canOrderStudies: true,
         canSignClinicalNotes: true,
+        canCoverOtherProfessionals: false,
         canManageBilling: false
     });
 
@@ -139,7 +140,7 @@ export default function TeamAndConfigPage() {
         setMemberForm({
             nombre: "", email: "", password: "", role: "vitacore-professional", specialty: "medicina_general",
             matricula: "", matriculaTipo: "MP", matriculaJurisdiccion: "", matriculaVerified: false,
-            canPrescribe: true, canOrderStudies: true, canSignClinicalNotes: true, canManageBilling: false
+            canPrescribe: true, canOrderStudies: true, canSignClinicalNotes: true, canCoverOtherProfessionals: false, canManageBilling: false
         });
         setIsMemberModalOpen(true);
     };
@@ -159,6 +160,7 @@ export default function TeamAndConfigPage() {
             canPrescribe: m.canPrescribe !== false,
             canOrderStudies: m.canOrderStudies !== false,
             canSignClinicalNotes: m.canSignClinicalNotes !== false,
+            canCoverOtherProfessionals: Boolean(m.canCoverOtherProfessionals),
             canManageBilling: Boolean(m.canManageBilling)
         });
         setIsMemberModalOpen(true);
@@ -376,6 +378,7 @@ export default function TeamAndConfigPage() {
                                                 {m.canSignClinicalNotes && <span className="px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 text-[10px] font-bold">Evoluciones</span>}
                                                 {m.canPrescribe && <span className="px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 text-[10px] font-bold">Prescripciones</span>}
                                                 {m.canOrderStudies && <span className="px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 text-[10px] font-bold">Órdenes</span>}
+                                                {m.canCoverOtherProfessionals && <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold">Suplencias</span>}
                                             </div>
                                         </>
                                     )}
@@ -600,6 +603,7 @@ export default function TeamAndConfigPage() {
                                             <label className="inline-flex items-center gap-1.5 font-semibold"><input type="checkbox" checked={memberForm.canSignClinicalNotes} onChange={e => setMemberForm(p => ({ ...p, canSignClinicalNotes: e.target.checked }))} /> Firmar evoluciones</label>
                                             <label className="inline-flex items-center gap-1.5 font-semibold"><input type="checkbox" checked={memberForm.canPrescribe} onChange={e => setMemberForm(p => ({ ...p, canPrescribe: e.target.checked }))} /> Emitir indicaciones/recetas</label>
                                             <label className="inline-flex items-center gap-1.5 font-semibold"><input type="checkbox" checked={memberForm.canOrderStudies} onChange={e => setMemberForm(p => ({ ...p, canOrderStudies: e.target.checked }))} /> Emitir órdenes</label>
+                                            <label className="inline-flex items-center gap-1.5 font-semibold"><input type="checkbox" checked={memberForm.canCoverOtherProfessionals} onChange={e => setMemberForm(p => ({ ...p, canCoverOtherProfessionals: e.target.checked }))} /> Habilitar suplencias clínicas auditables</label>
                                             <label className="inline-flex items-center gap-1.5 font-semibold"><input type="checkbox" checked={memberForm.matriculaVerified} onChange={e => setMemberForm(p => ({ ...p, matriculaVerified: e.target.checked }))} /> Matrícula verificada</label>
                                         </div>
                                     </div>

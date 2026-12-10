@@ -8,13 +8,14 @@ import {
 import { getDataRoot } from '../lib/dataPaths.js';
 
 function parseArgs(argv) {
-    const args = { dryRun: false, tenant: null, rollback: null, manifest: null };
+    const args = { dryRun: false, tenant: null, rollback: null, manifest: null, windowMinutes: 1440 };
     for (let i = 2; i < argv.length; i++) {
         const a = argv[i];
         if (a === '--dry-run') args.dryRun = true;
         else if (a === '--tenant' && argv[i + 1]) args.tenant = argv[++i];
         else if (a === '--rollback' && argv[i + 1]) args.rollback = argv[++i];
         else if (a === '--manifest' && argv[i + 1]) args.manifest = argv[++i];
+        else if (a === '--window-minutes' && argv[i + 1]) args.windowMinutes = Number(argv[++i]) || 1440;
     }
     return args;
 }
@@ -40,8 +41,11 @@ async function main() {
     const backupDir = path.join(getDataRoot(), 'migration_backups');
 
     if (args.rollback) {
-        console.log(`[Vitacore Migration] Ejecutando rollback desde manifiesto: ${args.rollback}`);
-        const res = await rollbackVitacoreMigration(path.resolve(args.rollback));
+        if (!args.tenant) {
+            throw new Error('Por seguridad, --rollback requiere indicar --tenant <tenantId>.');
+        }
+        console.log(`[Vitacore Migration] Ejecutando rollback seguro para tenant '${args.tenant}' desde manifiesto: ${args.rollback}`);
+        const res = await rollbackVitacoreMigration(path.resolve(args.rollback), { tenantId: args.tenant });
         console.log(JSON.stringify(res, null, 2));
         return;
     }
@@ -60,23 +64,24 @@ async function main() {
 
     let result;
     if (args.tenant) {
-        const tenantReport = await migrateTenantVitacoreJsonToPrisma(args.tenant, { dryRun: args.dryRun });
+        const tenantReport = await migrateTenantVitacoreJsonToPrisma(args.tenant, {
+            dryRun: args.dryRun,
+            manifestPath: args.dryRun ? null : manifestPath,
+            rollbackWindowMinutes: args.windowMinutes
+        });
         result = {
-            version: '4.0.0',
+            version: '4.1.0',
             dryRun: args.dryRun,
             executedAt: new Date().toISOString(),
             dbBackupPath,
             tenantsProcessed: 1,
             tenants: [tenantReport]
         };
-        if (!args.dryRun) {
-            await fs.mkdir(path.dirname(manifestPath), { recursive: true });
-            await fs.writeFile(manifestPath, JSON.stringify(result, null, 2), 'utf-8');
-        }
     } else {
         result = await migrateAllVitacoreJsonToPrisma({
             dryRun: args.dryRun,
-            manifestPath: args.dryRun ? null : manifestPath
+            manifestPath: args.dryRun ? null : manifestPath,
+            rollbackWindowMinutes: args.windowMinutes
         });
         result.dbBackupPath = dbBackupPath;
     }

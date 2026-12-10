@@ -95,10 +95,11 @@ export async function POST(request) {
             return NextResponse.json({ error: 'Paciente no encontrado en esta organización' }, { status: 404 });
         }
 
-        // Strict server-side prescriber identity verification (NEVER trust browser-provided prescriber identity)
+        // Strict server-side prescriber identity + mandatory matricula verification
         const actorRes = await resolveVerifiedClinicalActor(session, tenantId, {
             requestedProfessionalId: prescription.professionalId || null,
-            requirePrescribe: true
+            requirePrescribe: true,
+            requireMatricula: true
         });
         if (!actorRes.ok) {
             return NextResponse.json({ error: actorRes.error }, { status: actorRes.status });
@@ -209,6 +210,19 @@ export async function DELETE(request) {
         });
         if (!existing) {
             return NextResponse.json({ error: 'Receta no encontrada' }, { status: 404 });
+        }
+
+        const actorRes = await resolveVerifiedClinicalActor(session, tenantId, { requirePrescribe: true });
+        if (!actorRes.ok) {
+            return NextResponse.json({ error: actorRes.error }, { status: actorRes.status });
+        }
+        const originalAuthor = existing.authorUserId || existing.professionalId;
+        if (originalAuthor && String(actorRes.actor.id) !== String(originalAuthor)) {
+            if (!actorRes.actor.canCoverOtherProfessionals || String(searchParams.get('reason') || '').trim().length < 5) {
+                return NextResponse.json({
+                    error: 'Solo el profesional emisor o un profesional habilitado para suplencia (con motivo explícito) puede anular este documento.'
+                }, { status: 403 });
+            }
         }
 
         await prisma.prescription.update({

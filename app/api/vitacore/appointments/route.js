@@ -9,7 +9,10 @@ import {
     computeEndTime,
     detectAppointmentConflicts
 } from '@/lib/vitacore/scheduleEngine';
+import { withVitacoreLock } from '@/lib/vitacore/vitacoreLocker';
 import { logVitacoreAudit } from '@/lib/vitacore/audit';
+
+const SCHEDULE_OVERRIDE_ROLES = new Set(['cliente', 'admin', 'user', 'vitacore-admin']);
 
 function parseJson(str, fallback = []) {
     if (!str) return fallback;
@@ -175,81 +178,101 @@ export async function POST(request) {
             }
         }
 
-        // Validate schedule conflicts (overlaps, holidays, absences, shared resources)
-        const conflictCheck = await detectAppointmentConflicts({
-            tenantId,
-            date: String(appointment.date),
-            time: String(appointment.time),
-            durationMinutes,
-            professionalId: profId,
-            resourceId: appointment.resourceId || null,
-            ignoreScheduleRules: appointment.ignoreScheduleRules === true
-        });
-
-        if (conflictCheck.conflict) {
+        // Strict RBAC guard on ignoreScheduleRules: ONLY authorized clinic administration may bypass schedule rules
+        const requestedIgnoreRules = body?.ignoreScheduleRules === true || appointment.ignoreScheduleRules === true;
+        if (requestedIgnoreRules && !SCHEDULE_OVERRIDE_ROLES.has(session.role)) {
             return NextResponse.json({
-                error: conflictCheck.message,
-                conflictCode: conflictCheck.code,
-                conflictingAppointmentId: conflictCheck.conflictingAppointmentId || null
-            }, { status: 409 });
+                error: 'Solo personal administrativo autorizado o dirección del consultorio puede saltear las reglas horarias.'
+            }, { status: 403 });
         }
 
-        const initialStatus = VALID_APPOINTMENT_STATUSES.includes(appointment.status)
-            ? appointment.status
-            : 'reservado';
-
-        const nowIso = new Date().toISOString();
-        const initialHistory = [{
-            from: null,
-            to: initialStatus,
-            changedAt: nowIso,
-            actorId: session.id,
-            actorName: session.nombre,
-            actorRole: session.role,
-            reason: 'Alta de turno'
-        }];
-
-        const newAppointment = await prisma.appointment.create({
-            data: {
-                userId: tenantId,
-                patientId: appointment.patientId || null,
-                patientName: String(appointment.patientName).trim(),
-                patientPhone: String(appointment.patientPhone || appointment.patientDni || ''),
-                professionalId: profId,
-                professionalName: profName,
-                professionalSpecialty: profSpec,
+        // Serialize conflict check + insertion per tenant+date to prevent concurrent double-booking
+        const bookingResult = await withVitacoreLock(`agenda:${tenantId}:${String(appointment.date)}`, async () => {
+            const conflictCheck = await detectAppointmentConflicts({
+                tenantId,
                 date: String(appointment.date),
                 time: String(appointment.time),
                 durationMinutes,
-                endTime: conflictCheck.endTime || computeEndTime(appointment.time, durationMinutes),
-                consultationType: appointment.consultationType || resolvedServiceName,
-                specialty: resolvedSpecialty || null,
-                serviceId: appointment.serviceId || null,
-                serviceName: resolvedServiceName,
-                locationId: appointment.locationId || 'sede_principal',
-                locationName: appointment.locationName || 'Sede Principal',
+                professionalId: profId,
                 resourceId: appointment.resourceId || null,
-                resourceName: appointment.resourceName || null,
-                reason: appointment.reason || '',
-                status: initialStatus,
-                statusHistoryJson: JSON.stringify(initialHistory),
-                rescheduleHistoryJson: JSON.stringify([]),
-                reminderStatus: 'sin_enviar',
-                arrivedAt: initialStatus === 'en_espera' ? new Date() : null,
-                notes: appointment.notes || null,
-                createdBy: session.id,
-                updatedBy: session.id
+                ignoreScheduleRules: requestedIgnoreRules
+            });
+
+            if (conflictCheck.conflict) {
+                return {
+                    conflict: true,
+                    payload: {
+                        error: conflictCheck.message,
+                        conflictCode: conflictCheck.code,
+                        conflictingAppointmentId: conflictCheck.conflictingAppointmentId || null
+                    }
+                };
             }
+
+            const initialStatus = VALID_APPOINTMENT_STATUSES.includes(appointment.status)
+                ? appointment.status
+                : 'reservado';
+
+            const nowIso = new Date().toISOString();
+            const initialHistory = [{
+                from: null,
+                to: initialStatus,
+                changedAt: nowIso,
+                actorId: session.id,
+                actorName: session.nombre,
+                actorRole: session.role,
+                reason: requestedIgnoreRules ? 'Alta de turno (excepción administrativa de regla horaria)' : 'Alta de turno'
+            }];
+
+            const created = await prisma.appointment.create({
+                data: {
+                    userId: tenantId,
+                    patientId: appointment.patientId || null,
+                    patientName: String(appointment.patientName).trim(),
+                    patientPhone: String(appointment.patientPhone || appointment.patientDni || ''),
+                    professionalId: profId,
+                    professionalName: profName,
+                    professionalSpecialty: profSpec,
+                    date: String(appointment.date),
+                    time: String(appointment.time),
+                    durationMinutes,
+                    endTime: conflictCheck.endTime || computeEndTime(appointment.time, durationMinutes),
+                    consultationType: appointment.consultationType || resolvedServiceName,
+                    specialty: resolvedSpecialty || null,
+                    serviceId: appointment.serviceId || null,
+                    serviceName: resolvedServiceName,
+                    locationId: appointment.locationId || 'sede_principal',
+                    locationName: appointment.locationName || 'Sede Principal',
+                    resourceId: appointment.resourceId || null,
+                    resourceName: appointment.resourceName || null,
+                    reason: appointment.reason || '',
+                    status: initialStatus,
+                    statusHistoryJson: JSON.stringify(initialHistory),
+                    rescheduleHistoryJson: JSON.stringify([]),
+                    reminderStatus: 'sin_enviar',
+                    arrivedAt: initialStatus === 'en_espera' ? new Date() : null,
+                    notes: appointment.notes || null,
+                    createdBy: session.id,
+                    updatedBy: session.id
+                }
+            });
+
+            return { conflict: false, appointment: created };
         });
+
+        if (bookingResult.conflict) {
+            return NextResponse.json(bookingResult.payload, { status: 409 });
+        }
+        const newAppointment = bookingResult.appointment;
 
         await logVitacoreAudit({
             tenantId,
             session,
-            action: 'appointment.create',
+            action: requestedIgnoreRules ? 'appointment.create_schedule_override' : 'appointment.create',
             entityType: 'appointment',
             entityId: newAppointment.id,
             patientId: newAppointment.patientId,
-            details: { date: newAppointment.date, time: newAppointment.time, durationMinutes, professionalId: profId },
+            details: { date: newAppointment.date, time: newAppointment.time, durationMinutes, professionalId: profId, ignoreScheduleRules: requestedIgnoreRules },
             request
         });
 
@@ -322,170 +345,204 @@ export async function PUT(request) {
 
         const data = updatedData || {};
 
-        // Action 2: Reschedule preserving full history & checking new slot conflicts
-        const isReschedule =
-            action === 'reschedule' ||
-            (data.date !== undefined && data.date !== existing.date) ||
-            (data.time !== undefined && data.time !== existing.time) ||
-            (data.durationMinutes !== undefined && Number(data.durationMinutes) !== existing.durationMinutes);
-
-        let nextDate = existing.date;
-        let nextTime = existing.time;
-        let nextDuration = existing.durationMinutes || 30;
-        let nextEndTime = existing.endTime || computeEndTime(existing.time, nextDuration);
-        let nextProfId = data.professionalId !== undefined ? (data.professionalId || null) : existing.professionalId;
-        let nextResourceId = data.resourceId !== undefined ? (data.resourceId || null) : existing.resourceId;
-
-        if (isReschedule) {
-            if (existing.status === 'atendido') {
-                return NextResponse.json({ error: 'No se puede reprogramar un turno ya atendido.' }, { status: 409 });
-            }
-            nextDate = String(data.date ?? existing.date);
-            nextTime = String(data.time ?? existing.time);
-            nextDuration = Number(data.durationMinutes ?? existing.durationMinutes) || 30;
-
-            const conflictCheck = await detectAppointmentConflicts({
-                tenantId,
-                date: nextDate,
-                time: nextTime,
-                durationMinutes: nextDuration,
-                professionalId: nextProfId,
-                resourceId: nextResourceId,
-                excludeAppointmentId: existing.id,
-                ignoreScheduleRules: data.ignoreScheduleRules === true
-            });
-            if (conflictCheck.conflict) {
-                return NextResponse.json({
-                    error: conflictCheck.message,
-                    conflictCode: conflictCheck.code,
-                    conflictingAppointmentId: conflictCheck.conflictingAppointmentId || null
-                }, { status: 409 });
-            }
-
-            nextEndTime = conflictCheck.endTime || computeEndTime(nextTime, nextDuration);
-            rescheduleHistory.push({
-                fromDate: existing.date,
-                fromTime: existing.time,
-                toDate: nextDate,
-                toTime: nextTime,
-                fromDuration: existing.durationMinutes || 30,
-                toDuration: nextDuration,
-                reason: String(reason || data.rescheduleReason || 'Reprogramación solicitada'),
-                actorId: session.id,
-                actorName: session.nombre,
-                actorRole: session.role,
-                rescheduledAt: nowIso
-            });
+        const requestedIgnoreRules = body?.ignoreScheduleRules === true || data.ignoreScheduleRules === true;
+        if (requestedIgnoreRules && !SCHEDULE_OVERRIDE_ROLES.has(session.role)) {
+            return NextResponse.json({
+                error: 'Solo personal administrativo autorizado o dirección del consultorio puede saltear las reglas horarias al reprogramar.'
+            }, { status: 403 });
         }
 
-        // Action 3: Validate status transitions and record actor + timestamp
-        let nextStatus = existing.status;
-        let arrivedAt = existing.arrivedAt;
-        let startedAt = existing.startedAt;
-        let finishedAt = existing.finishedAt;
-        let cancelledAt = existing.cancelledAt;
-        let cancelledReason = existing.cancelledReason;
+        const targetDateForLock = String(data.date ?? existing.date);
+        const lockKey = `agenda:${tenantId}:${targetDateForLock}`;
 
-        if (data.status !== undefined && data.status !== existing.status) {
-            const targetStatus = String(data.status);
-            // Rescheduling a cancelled/absent appointment resets it cleanly to 'reservado'
-            const allowedViaReschedule = isReschedule && ['cancelado', 'ausente'].includes(existing.status) && targetStatus === 'reservado';
-
-            if (!allowedViaReschedule && !canTransitionAppointmentStatus(existing.status, targetStatus)) {
-                return NextResponse.json({
-                    error: `Transición de estado inválida: no se puede pasar de "${existing.status}" a "${targetStatus}".`,
-                    currentStatus: existing.status,
-                    requestedStatus: targetStatus
-                }, { status: 409 });
-            }
-
-            nextStatus = targetStatus;
-            if (targetStatus === 'en_espera' && !arrivedAt) arrivedAt = now;
-            if (targetStatus === 'en_atencion') {
-                if (!arrivedAt) arrivedAt = now;
-                if (!startedAt) startedAt = now;
-            }
-            if (targetStatus === 'atendido') {
-                if (!finishedAt) finishedAt = now;
-            }
-            if (targetStatus === 'cancelado') {
-                cancelledAt = now;
-                cancelledReason = String(reason || data.cancelledReason || 'Cancelado por el consultorio');
-            }
-
-            statusHistory.push({
-                from: existing.status,
-                to: targetStatus,
-                changedAt: nowIso,
-                actorId: session.id,
-                actorName: session.nombre,
-                actorRole: session.role,
-                reason: String(reason || data.statusReason || '')
+        const putOutcome = await withVitacoreLock(lockKey, async () => {
+            const freshExisting = await prisma.appointment.findFirst({
+                where: { id: String(appointmentId), userId: tenantId }
             });
-        } else if (isReschedule && ['cancelado', 'ausente'].includes(existing.status)) {
-            nextStatus = 'reservado';
-            statusHistory.push({
-                from: existing.status,
-                to: 'reservado',
-                changedAt: nowIso,
-                actorId: session.id,
-                actorName: session.nombre,
-                actorRole: session.role,
-                reason: 'Reprogramado'
-            });
-        }
-
-        const updated = await prisma.appointment.update({
-            where: { id: existing.id },
-            data: {
-                ...(data.patientName !== undefined && { patientName: data.patientName }),
-                ...(data.patientPhone !== undefined && { patientPhone: data.patientPhone }),
-                date: nextDate,
-                time: nextTime,
-                durationMinutes: nextDuration,
-                endTime: nextEndTime,
-                status: nextStatus,
-                statusHistoryJson: JSON.stringify(statusHistory),
-                rescheduleHistoryJson: JSON.stringify(rescheduleHistory),
-                arrivedAt,
-                startedAt,
-                finishedAt,
-                cancelledAt,
-                cancelledReason,
-                professionalId: nextProfId,
-                resourceId: nextResourceId,
-                ...(data.resourceName !== undefined && { resourceName: data.resourceName }),
-                ...(data.locationId !== undefined && { locationId: data.locationId }),
-                ...(data.locationName !== undefined && { locationName: data.locationName }),
-                ...(data.consultationType !== undefined && { consultationType: data.consultationType }),
-                ...(data.serviceId !== undefined && { serviceId: data.serviceId }),
-                ...(data.serviceName !== undefined && { serviceName: data.serviceName }),
-                ...(data.reason !== undefined && { reason: data.reason }),
-                ...(data.notes !== undefined && { notes: data.notes }),
-                ...(data.professionalName !== undefined && { professionalName: data.professionalName }),
-                ...(data.consultationId !== undefined && { consultationId: data.consultationId }),
-                updatedBy: session.id
+            if (!freshExisting) {
+                return { status: 404, payload: { error: 'Turno no encontrado en esta organización' } };
             }
+
+            const freshStatusHistory = parseJson(freshExisting.statusHistoryJson, []);
+            const freshRescheduleHistory = parseJson(freshExisting.rescheduleHistoryJson, []);
+
+            // Action 2: Reschedule preserving full history & checking new slot conflicts under lock
+            const isReschedule =
+                action === 'reschedule' ||
+                (data.date !== undefined && data.date !== freshExisting.date) ||
+                (data.time !== undefined && data.time !== freshExisting.time) ||
+                (data.durationMinutes !== undefined && Number(data.durationMinutes) !== freshExisting.durationMinutes);
+
+            let nextDate = freshExisting.date;
+            let nextTime = freshExisting.time;
+            let nextDuration = freshExisting.durationMinutes || 30;
+            let nextEndTime = freshExisting.endTime || computeEndTime(freshExisting.time, nextDuration);
+            let nextProfId = data.professionalId !== undefined ? (data.professionalId || null) : freshExisting.professionalId;
+            let nextResourceId = data.resourceId !== undefined ? (data.resourceId || null) : freshExisting.resourceId;
+
+            if (isReschedule) {
+                if (freshExisting.status === 'atendido') {
+                    return { status: 409, payload: { error: 'No se puede reprogramar un turno ya atendido.' } };
+                }
+                nextDate = String(data.date ?? freshExisting.date);
+                nextTime = String(data.time ?? freshExisting.time);
+                nextDuration = Number(data.durationMinutes ?? freshExisting.durationMinutes) || 30;
+
+                const conflictCheck = await detectAppointmentConflicts({
+                    tenantId,
+                    date: nextDate,
+                    time: nextTime,
+                    durationMinutes: nextDuration,
+                    professionalId: nextProfId,
+                    resourceId: nextResourceId,
+                    excludeAppointmentId: freshExisting.id,
+                    ignoreScheduleRules: requestedIgnoreRules
+                });
+                if (conflictCheck.conflict) {
+                    return {
+                        status: 409,
+                        payload: {
+                            error: conflictCheck.message,
+                            conflictCode: conflictCheck.code,
+                            conflictingAppointmentId: conflictCheck.conflictingAppointmentId || null
+                        }
+                    };
+                }
+
+                nextEndTime = conflictCheck.endTime || computeEndTime(nextTime, nextDuration);
+                freshRescheduleHistory.push({
+                    fromDate: freshExisting.date,
+                    fromTime: freshExisting.time,
+                    toDate: nextDate,
+                    toTime: nextTime,
+                    fromDuration: freshExisting.durationMinutes || 30,
+                    toDuration: nextDuration,
+                    reason: String(reason || data.rescheduleReason || 'Reprogramación solicitada'),
+                    actorId: session.id,
+                    actorName: session.nombre,
+                    actorRole: session.role,
+                    rescheduledAt: nowIso
+                });
+            }
+
+            // Action 3: Validate status transitions and record actor + timestamp
+            let nextStatus = freshExisting.status;
+            let arrivedAt = freshExisting.arrivedAt;
+            let startedAt = freshExisting.startedAt;
+            let finishedAt = freshExisting.finishedAt;
+            let cancelledAt = freshExisting.cancelledAt;
+            let cancelledReason = freshExisting.cancelledReason;
+
+            if (data.status !== undefined && data.status !== freshExisting.status) {
+                const targetStatus = String(data.status);
+                const allowedViaReschedule = isReschedule && ['cancelado', 'ausente'].includes(freshExisting.status) && targetStatus === 'reservado';
+
+                if (!allowedViaReschedule && !canTransitionAppointmentStatus(freshExisting.status, targetStatus)) {
+                    return {
+                        status: 409,
+                        payload: {
+                            error: `Transición de estado inválida: no se puede pasar de "${freshExisting.status}" a "${targetStatus}".`,
+                            currentStatus: freshExisting.status,
+                            requestedStatus: targetStatus
+                        }
+                    };
+                }
+
+                nextStatus = targetStatus;
+                if (targetStatus === 'en_espera' && !arrivedAt) arrivedAt = now;
+                if (targetStatus === 'en_atencion') {
+                    if (!arrivedAt) arrivedAt = now;
+                    if (!startedAt) startedAt = now;
+                }
+                if (targetStatus === 'atendido') {
+                    if (!finishedAt) finishedAt = now;
+                }
+                if (targetStatus === 'cancelado') {
+                    cancelledAt = now;
+                    cancelledReason = String(reason || data.cancelledReason || 'Cancelado por el consultorio');
+                }
+
+                freshStatusHistory.push({
+                    from: freshExisting.status,
+                    to: targetStatus,
+                    changedAt: nowIso,
+                    actorId: session.id,
+                    actorName: session.nombre,
+                    actorRole: session.role,
+                    reason: String(reason || data.statusReason || '')
+                });
+            } else if (isReschedule && ['cancelado', 'ausente'].includes(freshExisting.status)) {
+                nextStatus = 'reservado';
+                freshStatusHistory.push({
+                    from: freshExisting.status,
+                    to: 'reservado',
+                    changedAt: nowIso,
+                    actorId: session.id,
+                    actorName: session.nombre,
+                    actorRole: session.role,
+                    reason: 'Reprogramado'
+                });
+            }
+
+            const updated = await prisma.appointment.update({
+                where: { id: freshExisting.id },
+                data: {
+                    ...(data.patientName !== undefined && { patientName: data.patientName }),
+                    ...(data.patientPhone !== undefined && { patientPhone: data.patientPhone }),
+                    date: nextDate,
+                    time: nextTime,
+                    durationMinutes: nextDuration,
+                    endTime: nextEndTime,
+                    status: nextStatus,
+                    statusHistoryJson: JSON.stringify(freshStatusHistory),
+                    rescheduleHistoryJson: JSON.stringify(freshRescheduleHistory),
+                    arrivedAt,
+                    startedAt,
+                    finishedAt,
+                    cancelledAt,
+                    cancelledReason,
+                    professionalId: nextProfId,
+                    resourceId: nextResourceId,
+                    ...(data.resourceName !== undefined && { resourceName: data.resourceName }),
+                    ...(data.locationId !== undefined && { locationId: data.locationId }),
+                    ...(data.locationName !== undefined && { locationName: data.locationName }),
+                    ...(data.consultationType !== undefined && { consultationType: data.consultationType }),
+                    ...(data.serviceId !== undefined && { serviceId: data.serviceId }),
+                    ...(data.serviceName !== undefined && { serviceName: data.serviceName }),
+                    ...(data.reason !== undefined && { reason: data.reason }),
+                    ...(data.notes !== undefined && { notes: data.notes }),
+                    ...(data.professionalName !== undefined && { professionalName: data.professionalName }),
+                    ...(data.consultationId !== undefined && { consultationId: data.consultationId }),
+                    updatedBy: session.id
+                }
+            });
+
+            return { status: 200, updated, fromStatus: freshExisting.status, toStatus: nextStatus, isReschedule };
         });
+
+        if (putOutcome.status !== 200) {
+            return NextResponse.json(putOutcome.payload, { status: putOutcome.status });
+        }
 
         await logVitacoreAudit({
             tenantId,
             session,
-            action: isReschedule ? 'appointment.reschedule' : 'appointment.update',
+            action: putOutcome.isReschedule ? 'appointment.reschedule' : 'appointment.update',
             entityType: 'appointment',
-            entityId: existing.id,
-            patientId: existing.patientId,
+            entityId: putOutcome.updated.id,
+            patientId: putOutcome.updated.patientId,
             details: {
-                fromStatus: existing.status,
-                toStatus: nextStatus,
-                rescheduled: isReschedule
+                fromStatus: putOutcome.fromStatus,
+                toStatus: putOutcome.toStatus,
+                rescheduled: putOutcome.isReschedule,
+                ignoreScheduleRules: requestedIgnoreRules
             },
             request
         });
 
         return NextResponse.json({
             success: true,
-            appointment: hydrateAppointment(tenantId, updated)
+            appointment: hydrateAppointment(tenantId, putOutcome.updated)
         });
     } catch (error) {
         console.error('Error in /api/vitacore/appointments PUT:', error);

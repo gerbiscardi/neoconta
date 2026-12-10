@@ -93,7 +93,8 @@ export async function POST(request) {
 
         const actorRes = await resolveVerifiedClinicalActor(session, tenantId, {
             requestedProfessionalId: order.professionalId || null,
-            requireOrderStudies: true
+            requireOrderStudies: true,
+            requireMatricula: true
         });
         if (!actorRes.ok) {
             return NextResponse.json({ error: actorRes.error }, { status: actorRes.status });
@@ -201,6 +202,19 @@ export async function DELETE(request) {
         });
         if (!existing) {
             return NextResponse.json({ error: 'Orden no encontrada' }, { status: 404 });
+        }
+
+        const actorRes = await resolveVerifiedClinicalActor(session, tenantId, { requireOrderStudies: true });
+        if (!actorRes.ok) {
+            return NextResponse.json({ error: actorRes.error }, { status: actorRes.status });
+        }
+        const originalAuthor = existing.authorUserId || existing.professionalId;
+        if (originalAuthor && String(actorRes.actor.id) !== String(originalAuthor)) {
+            if (!actorRes.actor.canCoverOtherProfessionals || String(searchParams.get('reason') || '').trim().length < 5) {
+                return NextResponse.json({
+                    error: 'Solo el profesional emisor o un profesional habilitado para suplencia (con motivo explícito) puede anular esta orden.'
+                }, { status: 403 });
+            }
         }
 
         await prisma.medicalOrder.update({

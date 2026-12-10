@@ -111,6 +111,8 @@ model Consultation {
   closedAt               DateTime?
   closedBy               String?
   closedByName           String?
+  suplenciaBy            String?
+  suplenciaReason        String?
   annulledAt             DateTime?
   annulledBy             String?
   annulledReason         String?
@@ -271,6 +273,7 @@ model VitacoreProfessionalProfile {
   canPrescribe          Boolean  @default(true)
   canOrderStudies       Boolean  @default(true)
   canSignClinicalNotes  Boolean  @default(true)
+  canCoverOtherProfessionals Boolean @default(false)
   canManageBilling      Boolean  @default(false)
   cuit                  String?
   signatureUrl          String?
@@ -364,7 +367,8 @@ model VitacoreBillingRecord {
   serviceId        String?
   serviceName      String
   date             String
-  coverageType     String   @default("particular") // "particular" | "obra_social" | "mixto"
+  coverageType     String   @default("particular") // "particular" | "obra_social" | "mixto" | "pendiente_determinar"
+  coverageStatus   String   @default("asignada")   // "asignada" | "pendiente_determinar"
   obraSocial       String?
   totalAmount      Float
   coverageAmount   Float    @default(0)
@@ -376,7 +380,8 @@ model VitacoreBillingRecord {
   invoiceId        String?
   invoiceCae       String?
   invoiceNumber    String?
-  invoiceStatus    String   @default("sin_facturar") // "sin_facturar" | "facturado_arca" | "anulado"
+  invoiceStatus    String   @default("sin_facturar") // "sin_facturar" | "facturado_arca" | "pendiente_conciliacion" | "anulado"
+  reconciliationNote String?
   notes            String?
   createdBy        String?
   updatedBy        String?

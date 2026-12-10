@@ -42,13 +42,14 @@ export default function DashboardLayout({ children }) {
             const user = JSON.parse(userStr);
             setCurrentUser(user);
             
-            const targetUserId = (user.role === 'vitacore-professional' || user.role === 'vitacore-receptionist' || user.role === 'vitacore-admin') ? user.parentId : user.id;
+            const isVitacoreSubAccount = ['vitacore-professional', 'vitacore-receptionist', 'vitacore-admin'].includes(user.role);
+            const targetUserId = isVitacoreSubAccount ? user.parentId : user.id;
             fetch(`/api/user/config?userId=${targetUserId}`)
                 .then(res => res.json())
                 .then(data => {
                     if (data.success) {
                         setUserConfig(data);
-                        if (data.userRole && data.userRole !== user.role && user.id !== 'admin' && user.email !== 'admin@neoconta.com') {
+                        if (!isVitacoreSubAccount && data.userRole && data.userRole !== user.role && user.id !== 'admin' && user.email !== 'admin@neoconta.com') {
                             user.role = data.userRole;
                             localStorage.setItem('neoconta_user', JSON.stringify(user));
                             setCurrentUser({ ...user });

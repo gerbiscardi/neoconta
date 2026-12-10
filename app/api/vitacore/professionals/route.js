@@ -92,6 +92,7 @@ export async function GET(request) {
                 canPrescribe: prof.canPrescribe !== undefined ? prof.canPrescribe : (p.role === 'vitacore-professional'),
                 canOrderStudies: prof.canOrderStudies !== undefined ? prof.canOrderStudies : (p.role === 'vitacore-professional'),
                 canSignClinicalNotes: prof.canSignClinicalNotes !== undefined ? prof.canSignClinicalNotes : (p.role === 'vitacore-professional'),
+                canCoverOtherProfessionals: prof.canCoverOtherProfessionals === true,
                 canManageBilling: prof.canManageBilling !== undefined ? prof.canManageBilling : (p.role === 'vitacore-admin' || p.role === 'vitacore-receptionist')
             });
         });
@@ -179,6 +180,7 @@ export async function POST(request) {
                 canPrescribe: isClinical ? professional.canPrescribe !== false : false,
                 canOrderStudies: isClinical ? professional.canOrderStudies !== false : false,
                 canSignClinicalNotes: isClinical ? professional.canSignClinicalNotes !== false : false,
+                canCoverOtherProfessionals: isClinical ? professional.canCoverOtherProfessionals === true : false,
                 canManageBilling: assignedRole === 'vitacore-admin' || (assignedRole === 'vitacore-receptionist' && professional.canManageBilling !== false),
                 cuit: professional.cuit ? String(professional.cuit).trim() : null,
                 signatureUrl: professional.signature || null,
@@ -335,6 +337,7 @@ export async function PUT(request) {
             canPrescribe: isClinical ? (updatedData.canPrescribe !== undefined ? Boolean(updatedData.canPrescribe) : (existingProfile?.canPrescribe ?? true)) : false,
             canOrderStudies: isClinical ? (updatedData.canOrderStudies !== undefined ? Boolean(updatedData.canOrderStudies) : (existingProfile?.canOrderStudies ?? true)) : false,
             canSignClinicalNotes: isClinical ? (updatedData.canSignClinicalNotes !== undefined ? Boolean(updatedData.canSignClinicalNotes) : (existingProfile?.canSignClinicalNotes ?? true)) : false,
+            canCoverOtherProfessionals: isClinical ? (updatedData.canCoverOtherProfessionals !== undefined ? Boolean(updatedData.canCoverOtherProfessionals) : (existingProfile?.canCoverOtherProfessionals ?? false)) : false,
             canManageBilling: updatedData.canManageBilling !== undefined
                 ? Boolean(updatedData.canManageBilling)
                 : (existingProfile?.canManageBilling ?? (nextRole === 'vitacore-admin' || nextRole === 'vitacore-receptionist')),

@@ -11,7 +11,8 @@ export async function POST(request) {
     try {
         const session = await getServerSession(request);
         const body = await request.json();
-        const { userId, patientId, action, patient: incomingPatient, draftText, reason, prescription, observations } = body || {};
+        // Deliberately DO NOT accept client-supplied `patient` or `consultations` as a substitute for DB truth!
+        const { userId, patientId, action, draftText, reason, prescription, observations } = body || {};
 
         const auth = authorizeVitacoreAccess(session, userId, 'clinical_ai');
         if (!auth.authorized) {
@@ -27,34 +28,47 @@ export async function POST(request) {
             return NextResponse.json({ error: 'Acción de IA no válida.' }, { status: 400 });
         }
 
+        // Strict authenticated clinical source: ALWAYS require a valid tenant-scoped patientId in Prisma
+        if (!patientId || !String(patientId).trim()) {
+            return NextResponse.json({
+                error: 'patientId es requerido: la IA clínica opera exclusivamente sobre registros autenticados del servidor y no acepta historias clínicas enviadas por el navegador.'
+            }, { status: 400 });
+        }
+
         if (action === 'soep' && (!draftText || !String(draftText).trim())) {
             return NextResponse.json({ error: 'El borrador de observaciones es requerido.' }, { status: 400 });
         }
 
-        // Load authoritative patient + consultations from Prisma when patientId is supplied (scoped to tenant)
-        let dbPatient = null;
-        if (patientId) {
-            dbPatient = await prisma.patient.findFirst({
-                where: { id: String(patientId), userId: auth.tenantId },
-                include: {
-                    consultations: {
-                        where: { status: { not: 'anulada' }, isError: false },
-                        orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
-                        take: 20
-                    }
+        const dbPatient = await prisma.patient.findFirst({
+            where: { id: String(patientId), userId: auth.tenantId },
+            include: {
+                consultations: {
+                    where: { status: { not: 'anulada' }, isError: false },
+                    orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
+                    take: 20
                 }
-            });
-            if (!dbPatient) {
-                return NextResponse.json({ error: 'Paciente no encontrado en esta organización.' }, { status: 404 });
+            }
+        });
+        if (!dbPatient) {
+            return NextResponse.json({ error: 'Paciente no encontrado en esta organización.' }, { status: 404 });
+        }
+
+        // Merge structured allergies from DB into alerts context (never from browser!)
+        let structuredAllergiesText = '';
+        if (dbPatient.allergiesJson) {
+            try {
+                const parsed = JSON.parse(dbPatient.allergiesJson);
+                if (Array.isArray(parsed) && parsed.length > 0) {
+                    structuredAllergiesText = parsed.map(a => (typeof a === 'string' ? a : a?.substance)).filter(Boolean).join(', ');
+                }
+            } catch {
+                // ignore malformed json
             }
         }
-
-        const effectivePatient = dbPatient || incomingPatient || null;
-        const effectiveConsultations = dbPatient?.consultations || incomingPatient?.consultations || [];
-
-        if (action === 'summary' && (!effectivePatient || !Array.isArray(effectiveConsultations))) {
-            return NextResponse.json({ error: 'Se requiere información clínica del paciente para resumir.' }, { status: 400 });
-        }
+        const authoritativePatient = {
+            ...dbPatient,
+            importantDetails: [dbPatient.importantDetails, structuredAllergiesText].filter(Boolean).join(' | ')
+        };
 
         const apiKey = process.env.GEMINI_API_KEY;
         if (!apiKey || apiKey.trim() === '') {
@@ -65,8 +79,8 @@ export async function POST(request) {
 
         const { prompt, minimizedFields, recordsSentCount } = buildMinimizedClinicalPrompt({
             action,
-            patient: effectivePatient,
-            consultations: effectiveConsultations,
+            patient: authoritativePatient,
+            consultations: dbPatient.consultations || [],
             draftText,
             reason,
             prescription,
@@ -94,12 +108,13 @@ export async function POST(request) {
             session,
             action: `ai.assist_${action}`,
             entityType: 'clinical_ai',
-            entityId: patientId || 'draft',
-            patientId: patientId || null,
+            entityId: dbPatient.id,
+            patientId: dbPatient.id,
             details: {
                 minimizedFields,
                 recordsSentCount,
                 piiStripped: true,
+                authoritativeDbSource: true,
                 requiresHumanApproval: true
             },
             request
