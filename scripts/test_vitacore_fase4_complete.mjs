@@ -324,8 +324,8 @@ try {
     assert.equal(outsideBook.status, 409);
     ok('Bloqueo de feriados y turnos fuera de la franja horaria del profesional (409)');
 
-    // Valid booking 10:00-10:30 using shared resource equipo_oct
-    const book1 = await appointmentsRoute.POST(makeReq('/api/vitacore/appointments', {
+    // Incompatible resource booking: medicina_general trying to book Equipo OCT Oftalmológico -> 422
+    const incompatibleRes = await appointmentsRoute.POST(makeReq('/api/vitacore/appointments', {
         method: 'POST',
         cookie: cookies.recep,
         body: {
@@ -336,6 +336,26 @@ try {
                 professionalId: profMed.id,
                 resourceId: 'equipo_oct',
                 resourceName: 'Equipo OCT Oftalmológico',
+                date: testDate,
+                time: '10:00',
+                durationMinutes: 30
+            }
+        }
+    }));
+    assert.equal(incompatibleRes.status, 422);
+
+    // Valid booking 10:00-10:30 using shared generic room consultorio_1
+    const book1 = await appointmentsRoute.POST(makeReq('/api/vitacore/appointments', {
+        method: 'POST',
+        cookie: cookies.recep,
+        body: {
+            appointment: {
+                patientId: pat1.id,
+                patientName: pat1.name,
+                patientPhone: pat1.phone,
+                professionalId: profMed.id,
+                resourceId: 'consultorio_1',
+                resourceName: 'Consultorio 1',
                 date: testDate,
                 time: '10:00',
                 durationMinutes: 30
@@ -356,17 +376,17 @@ try {
     assert.equal(overlapProf.status, 409);
     assert.equal((await overlapProf.json()).conflictCode, 'PROFESSIONAL_OVERLAP');
 
-    // Overlapping booking for DIFFERENT professional on SAME shared resource equipo_oct at 10:00 -> 409
+    // Overlapping booking for DIFFERENT professional on SAME shared resource consultorio_1 at 10:00 -> 409
     const overlapRes = await appointmentsRoute.POST(makeReq('/api/vitacore/appointments', {
         method: 'POST',
         cookie: cookies.recep,
         body: {
-            appointment: { patientName: 'Paciente Recurso', patientPhone: '1199990001', professionalId: profKine.id, resourceId: 'equipo_oct', date: testDate, time: '10:00', durationMinutes: 30 }
+            appointment: { patientName: 'Paciente Recurso', patientPhone: '1199990001', professionalId: profKine.id, resourceId: 'consultorio_1', date: testDate, time: '10:00', durationMinutes: 30 }
         }
     }));
     assert.equal(overlapRes.status, 409);
     assert.equal((await overlapRes.json()).conflictCode, 'RESOURCE_OVERLAP');
-    ok('Prevención de solapamientos tanto por profesional como por recurso compartido (409)');
+    ok('Coherencia de especialidad/recurso (422) y prevención de solapamientos por profesional y recurso compartido (409)');
 
     // Honest WhatsApp reminder link generation (must NOT declare delivered)
     const remRes = await appointmentsRoute.PUT(makeReq('/api/vitacore/appointments', {
