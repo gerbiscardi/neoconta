@@ -9,6 +9,7 @@ import {
     computeEndTime,
     detectAppointmentConflicts
 } from '@/lib/vitacore/scheduleEngine';
+import { validateAppointmentCoherence } from '@/lib/vitacore/coherence';
 import { withVitacoreLock } from '@/lib/vitacore/vitacoreLocker';
 import { logVitacoreAudit } from '@/lib/vitacore/audit';
 
@@ -146,19 +147,20 @@ export async function POST(request) {
             return NextResponse.json({ error: 'Faltan campos obligatorios (paciente, fecha, hora)' }, { status: 400 });
         }
 
-        // Resolve duration from service catalog if serviceId provided
+        // Resolve duration & service from catalog if serviceId provided
         let durationMinutes = Number(appointment.durationMinutes) || 30;
         let resolvedServiceName = appointment.serviceName || appointment.consultationType || 'Consulta General';
         let resolvedSpecialty = appointment.specialty || appointment.professionalSpecialty || '';
+        let resolvedService = null;
 
         if (appointment.serviceId) {
-            const svc = await prisma.vitacoreServiceCatalog.findFirst({
+            resolvedService = await prisma.vitacoreServiceCatalog.findFirst({
                 where: { id: String(appointment.serviceId), userId: tenantId }
             });
-            if (svc) {
-                durationMinutes = Number(appointment.durationMinutes) || svc.durationMinutes || 30;
-                resolvedServiceName = svc.name;
-                resolvedSpecialty = resolvedSpecialty || svc.specialty;
+            if (resolvedService) {
+                durationMinutes = Number(appointment.durationMinutes) || resolvedService.durationMinutes || 30;
+                resolvedServiceName = resolvedService.name;
+                resolvedSpecialty = resolvedService.specialty || resolvedSpecialty;
             }
         }
 
@@ -166,15 +168,69 @@ export async function POST(request) {
         let profId = appointment.professionalId ? String(appointment.professionalId) : null;
         let profName = appointment.professionalName || 'Director Clínico';
         let profSpec = appointment.professionalSpecialty || resolvedSpecialty || '';
+        let resolvedProf = null;
 
         if (profId) {
-            const profProfile = await prisma.vitacoreProfessionalProfile.findFirst({
+            resolvedProf = await prisma.vitacoreProfessionalProfile.findFirst({
                 where: { userId: tenantId, OR: [{ accountId: profId }, { id: profId }] }
             });
-            if (profProfile) {
-                profId = profProfile.accountId;
-                profName = profProfile.nombre;
-                profSpec = profProfile.specialty || profSpec;
+            if (resolvedProf) {
+                profId = resolvedProf.accountId;
+                profName = resolvedProf.nombre;
+                profSpec = resolvedProf.specialty || profSpec;
+                if (!resolvedSpecialty) resolvedSpecialty = resolvedProf.specialty || '';
+            }
+        }
+
+        // Validate coherence between professional, service, resource & location
+        const requestedCrossSpecialtyOverride = body?.allowCrossSpecialtyOverride === true || appointment.allowCrossSpecialtyOverride === true;
+        if (requestedCrossSpecialtyOverride && !SCHEDULE_OVERRIDE_ROLES.has(session.role)) {
+            return NextResponse.json({
+                error: 'Solo administración o dirección puede autorizar excepciones entre especialidades y recursos.'
+            }, { status: 403 });
+        }
+
+        let resolvedResource = null;
+        let resolvedLocationId = appointment.locationId || 'sede_principal';
+        let resolvedLocationName = appointment.locationName || 'Sede Principal';
+
+        if (resolvedProf || resolvedService || appointment.resourceId) {
+            const [clinicCfg, allProfs, allRules] = await Promise.all([
+                prisma.vitacoreClinicConfig.findUnique({ where: { userId: tenantId } }),
+                prisma.vitacoreProfessionalProfile.findMany({ where: { userId: tenantId, status: 'active' } }),
+                prisma.vitacoreScheduleRule.findMany({ where: { userId: tenantId, active: true } })
+            ]);
+            const cfgResources = parseJson(clinicCfg?.resourcesJson, []);
+            const cfgLocations = parseJson(clinicCfg?.locationsJson, []);
+
+            if (appointment.resourceId) {
+                resolvedResource = cfgResources.find(r => String(r.id) === String(appointment.resourceId)) || {
+                    id: String(appointment.resourceId),
+                    name: appointment.resourceName || String(appointment.resourceId),
+                    locationId: null,
+                    type: ''
+                };
+            }
+            const matchedLoc = cfgLocations.find(l => String(l.id) === String(resolvedLocationId));
+            if (matchedLoc) {
+                resolvedLocationName = matchedLoc.name;
+            }
+
+            if (!requestedCrossSpecialtyOverride) {
+                const coherence = validateAppointmentCoherence({
+                    prof: resolvedProf,
+                    service: resolvedService,
+                    resource: resolvedResource,
+                    locationId: appointment.locationId || null,
+                    professionals: allProfs,
+                    scheduleRules: allRules
+                });
+                if (!coherence.valid) {
+                    return NextResponse.json({
+                        error: coherence.error,
+                        code: coherence.code
+                    }, { status: 422 });
+                }
             }
         }
 
@@ -186,8 +242,25 @@ export async function POST(request) {
             }, { status: 403 });
         }
 
-        // Serialize conflict check + insertion per tenant+date to prevent concurrent double-booking
+        const clientRequestId = String(body?.clientRequestId || appointment.clientRequestId || '').trim().slice(0, 80) || null;
+        const cleanPatientName = String(appointment.patientName).trim();
+
+        // Serialize idempotency check + conflict check + insertion per tenant+date to prevent concurrent double-booking
         const bookingResult = await withVitacoreLock(`agenda:${tenantId}:${String(appointment.date)}`, async () => {
+            // 1. Idempotency replay protection (same clientRequestId -> return existing appointment without duplicating!)
+            if (clientRequestId) {
+                const existingByKey = await prisma.appointment.findFirst({
+                    where: {
+                        userId: tenantId,
+                        clientRequestId,
+                        status: { not: 'cancelado' }
+                    }
+                });
+                if (existingByKey) {
+                    return { idempotentReplay: true, conflict: false, appointment: existingByKey };
+                }
+            }
+
             const conflictCheck = await detectAppointmentConflicts({
                 tenantId,
                 date: String(appointment.date),
@@ -199,6 +272,34 @@ export async function POST(request) {
             });
 
             if (conflictCheck.conflict) {
+                // Check if the conflicting appointment is actually the EXACT SAME booking (double-submit/retry)
+                if (conflictCheck.conflictingAppointmentId) {
+                    const existingConflict = await prisma.appointment.findFirst({
+                        where: { id: conflictCheck.conflictingAppointmentId, userId: tenantId }
+                    });
+                    if (existingConflict) {
+                        const samePatient = appointment.patientId && existingConflict.patientId
+                            ? String(appointment.patientId) === String(existingConflict.patientId)
+                            : cleanPatientName.toLowerCase() === String(existingConflict.patientName || '').trim().toLowerCase();
+                        const sameSlot =
+                            String(existingConflict.date) === String(appointment.date) &&
+                            String(existingConflict.time) === String(appointment.time) &&
+                            String(existingConflict.professionalId || '') === String(profId || '');
+
+                        if (samePatient && sameSlot) {
+                            return {
+                                conflict: true,
+                                payload: {
+                                    error: 'Este turno ya se encuentra registrado para este paciente en ese horario.',
+                                    conflictCode: 'ALREADY_REGISTERED_SAME_APPOINTMENT',
+                                    alreadyRegistered: true,
+                                    conflictingAppointmentId: existingConflict.id,
+                                    existingAppointment: hydrateAppointment(tenantId, existingConflict)
+                                }
+                            };
+                        }
+                    }
+                }
                 return {
                     conflict: true,
                     payload: {
@@ -228,7 +329,7 @@ export async function POST(request) {
                 data: {
                     userId: tenantId,
                     patientId: appointment.patientId || null,
-                    patientName: String(appointment.patientName).trim(),
+                    patientName: cleanPatientName,
                     patientPhone: String(appointment.patientPhone || appointment.patientDni || ''),
                     professionalId: profId,
                     professionalName: profName,
@@ -239,12 +340,12 @@ export async function POST(request) {
                     endTime: conflictCheck.endTime || computeEndTime(appointment.time, durationMinutes),
                     consultationType: appointment.consultationType || resolvedServiceName,
                     specialty: resolvedSpecialty || null,
-                    serviceId: appointment.serviceId || null,
+                    serviceId: resolvedService?.id || appointment.serviceId || null,
                     serviceName: resolvedServiceName,
-                    locationId: appointment.locationId || 'sede_principal',
-                    locationName: appointment.locationName || 'Sede Principal',
+                    locationId: resolvedLocationId,
+                    locationName: resolvedLocationName,
                     resourceId: appointment.resourceId || null,
-                    resourceName: appointment.resourceName || null,
+                    resourceName: resolvedResource?.name || appointment.resourceName || null,
                     reason: appointment.reason || '',
                     status: initialStatus,
                     statusHistoryJson: JSON.stringify(initialHistory),
@@ -252,12 +353,13 @@ export async function POST(request) {
                     reminderStatus: 'sin_enviar',
                     arrivedAt: initialStatus === 'en_espera' ? new Date() : null,
                     notes: appointment.notes || null,
+                    clientRequestId,
                     createdBy: session.id,
                     updatedBy: session.id
                 }
             });
 
-            return { conflict: false, appointment: created };
+            return { idempotentReplay: false, conflict: false, appointment: created };
         });
 
         if (bookingResult.conflict) {
@@ -265,19 +367,41 @@ export async function POST(request) {
         }
         const newAppointment = bookingResult.appointment;
 
+        if (bookingResult.idempotentReplay) {
+            return NextResponse.json({
+                success: true,
+                alreadyRegistered: true,
+                idempotentReplay: true,
+                message: 'Este turno ya fue registrado correctamente.',
+                appointment: hydrateAppointment(tenantId, newAppointment)
+            }, { status: 200 });
+        }
+
         await logVitacoreAudit({
             tenantId,
             session,
-            action: requestedIgnoreRules ? 'appointment.create_schedule_override' : 'appointment.create',
+            action: requestedIgnoreRules
+                ? 'appointment.create_schedule_override'
+                : (requestedCrossSpecialtyOverride ? 'appointment.create_cross_specialty_override' : 'appointment.create'),
             entityType: 'appointment',
             entityId: newAppointment.id,
             patientId: newAppointment.patientId,
-            details: { date: newAppointment.date, time: newAppointment.time, durationMinutes, professionalId: profId, ignoreScheduleRules: requestedIgnoreRules },
+            details: {
+                date: newAppointment.date,
+                time: newAppointment.time,
+                durationMinutes,
+                professionalId: profId,
+                serviceId: newAppointment.serviceId,
+                resourceId: newAppointment.resourceId,
+                ignoreScheduleRules: requestedIgnoreRules,
+                crossSpecialtyOverride: requestedCrossSpecialtyOverride
+            },
             request
         });
 
         return NextResponse.json({
             success: true,
+            alreadyRegistered: false,
             appointment: hydrateAppointment(tenantId, newAppointment)
         }, { status: 201 });
     } catch (error) {
@@ -379,6 +503,41 @@ export async function PUT(request) {
             let nextEndTime = freshExisting.endTime || computeEndTime(freshExisting.time, nextDuration);
             let nextProfId = data.professionalId !== undefined ? (data.professionalId || null) : freshExisting.professionalId;
             let nextResourceId = data.resourceId !== undefined ? (data.resourceId || null) : freshExisting.resourceId;
+            const nextServiceId = data.serviceId !== undefined ? (data.serviceId || null) : freshExisting.serviceId;
+            const nextLocationId = data.locationId !== undefined ? (data.locationId || null) : freshExisting.locationId;
+
+            if (data.professionalId !== undefined || data.serviceId !== undefined || data.resourceId !== undefined || data.locationId !== undefined) {
+                const allowCross = body?.allowCrossSpecialtyOverride === true || data.allowCrossSpecialtyOverride === true;
+                if (allowCross && !SCHEDULE_OVERRIDE_ROLES.has(session.role)) {
+                    return { status: 403, payload: { error: 'Solo administración o dirección puede autorizar excepciones entre especialidades y recursos.' } };
+                }
+                if (!allowCross) {
+                    const [clinicCfg, allProfs, allRules, resolvedSvc] = await Promise.all([
+                        prisma.vitacoreClinicConfig.findUnique({ where: { userId: tenantId } }),
+                        prisma.vitacoreProfessionalProfile.findMany({ where: { userId: tenantId, status: 'active' } }),
+                        prisma.vitacoreScheduleRule.findMany({ where: { userId: tenantId, active: true } }),
+                        nextServiceId ? prisma.vitacoreServiceCatalog.findFirst({ where: { id: String(nextServiceId), userId: tenantId } }) : null
+                    ]);
+                    const resolvedProf = nextProfId
+                        ? allProfs.find(p => String(p.accountId) === String(nextProfId) || String(p.id) === String(nextProfId)) || null
+                        : null;
+                    const cfgResources = parseJson(clinicCfg?.resourcesJson, []);
+                    const resolvedRes = nextResourceId
+                        ? cfgResources.find(r => String(r.id) === String(nextResourceId)) || null
+                        : null;
+                    const coherence = validateAppointmentCoherence({
+                        prof: resolvedProf,
+                        service: resolvedSvc,
+                        resource: resolvedRes,
+                        locationId: nextLocationId,
+                        professionals: allProfs,
+                        scheduleRules: allRules
+                    });
+                    if (!coherence.valid) {
+                        return { status: 422, payload: { error: coherence.error, code: coherence.code } };
+                    }
+                }
+            }
 
             if (isReschedule) {
                 if (freshExisting.status === 'atendido') {

@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useCallback, Suspense } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo, Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -13,6 +13,7 @@ import {
     Stethoscope,
     Receipt,
     UserCheck,
+    CheckCircle2,
     X,
     AlertCircle,
     History,
@@ -20,6 +21,10 @@ import {
 } from "lucide-react";
 import VitacoreHeader from "@/app/components/VitacoreHeader";
 import WhatsAppModal from "@/app/components/WhatsAppModal";
+import {
+    isServiceCompatibleWithProfessional,
+    isResourceCompatibleWithContext
+} from "@/lib/vitacore/coherence";
 
 const STATUS_META = {
     reservado: { label: "Reservado", cls: "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300" },
@@ -70,14 +75,30 @@ function VitacoreTurnosContent() {
     const [patients, setPatients] = useState([]);
     const [professionals, setProfessionals] = useState([]);
     const [services, setServices] = useState([]);
+    const [scheduleRules, setScheduleRules] = useState([]);
     const [clinicConfig, setClinicConfig] = useState(null);
 
-    // New appointment modal + availability
+    // Rich green confirmation banner + row highlight (persists cleanly without jarring page flicker)
+    const [confirmedBanner, setConfirmedBanner] = useState(null);
+    const [highlightedAppointmentId, setHighlightedAppointmentId] = useState(null);
+
+    // New appointment modal + availability + idempotency
     const [isCreateOpen, setIsCreateOpen] = useState(false);
     const [availability, setAvailability] = useState(null);
     const [loadingSlots, setLoadingSlots] = useState(false);
     const [formError, setFormError] = useState("");
+    const [coherenceHint, setCoherenceHint] = useState("");
+    const [existingSameApp, setExistingSameApp] = useState(null);
     const [submitting, setSubmitting] = useState(false);
+    const submitLockRef = useRef(false);
+    const prefillConsumedKeyRef = useRef("");
+    const clientRequestIdRef = useRef("");
+
+    const makeClientRequestId = () =>
+        (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+            ? `appt_${crypto.randomUUID()}`
+            : `appt_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
     const [newApp, setNewApp] = useState({
         patientId: "",
         patientName: "",
@@ -107,11 +128,11 @@ function VitacoreTurnosContent() {
             : u.id;
     };
 
-    const loadData = useCallback(async (user, dateStr, mode) => {
+    const loadData = useCallback(async (user, dateStr, mode, { silent = false } = {}) => {
         const tenantId = getTenantId(user);
         if (!tenantId) return;
         try {
-            setLoading(true);
+            if (!silent) setLoading(true);
             setError("");
             const appQuery = mode === "week"
                 ? (() => {
@@ -120,20 +141,22 @@ function VitacoreTurnosContent() {
                 })()
                 : `date=${dateStr}`;
 
-            const [appRes, patRes, profRes, cfgRes, svcRes] = await Promise.all([
+            const [appRes, patRes, profRes, cfgRes, svcRes, schRes] = await Promise.all([
                 fetch(`/api/vitacore/appointments?userId=${encodeURIComponent(tenantId)}&${appQuery}`),
                 fetch(`/api/vitacore/patients?userId=${encodeURIComponent(tenantId)}`),
                 fetch(`/api/vitacore/professionals?userId=${encodeURIComponent(tenantId)}`),
                 fetch(`/api/vitacore/clinic-config?userId=${encodeURIComponent(tenantId)}`),
-                fetch(`/api/vitacore/services?userId=${encodeURIComponent(tenantId)}`).catch(() => ({ json: async () => ({ services: [] }) }))
+                fetch(`/api/vitacore/services?userId=${encodeURIComponent(tenantId)}`).catch(() => ({ json: async () => ({ services: [] }) })),
+                fetch(`/api/vitacore/schedules?userId=${encodeURIComponent(tenantId)}`).catch(() => ({ json: async () => ({ rules: [] }) }))
             ]);
 
-            const [appData, patData, profData, cfgData, svcData] = await Promise.all([
+            const [appData, patData, profData, cfgData, svcData, schData] = await Promise.all([
                 appRes.json(),
                 patRes.json(),
                 profRes.json(),
                 cfgRes.json(),
-                svcRes.json ? svcRes.json() : { services: [] }
+                svcRes.json ? svcRes.json() : { services: [] },
+                schRes.json ? schRes.json() : { rules: [] }
             ]);
 
             if (!appRes.ok) {
@@ -145,10 +168,11 @@ function VitacoreTurnosContent() {
             if (profData.success) setProfessionals(profData.professionals || []);
             if (cfgData.success) setClinicConfig(cfgData.config || null);
             if (svcData?.success) setServices(svcData.services || []);
+            if (schData?.success) setScheduleRules(schData.rules || []);
         } catch {
             setError("Error de conexión al cargar la agenda.");
         } finally {
-            setLoading(false);
+            if (!silent) setLoading(false);
         }
     }, []);
 
@@ -163,23 +187,53 @@ function VitacoreTurnosContent() {
         loadData(user, selectedDate, viewMode);
     }, [router, selectedDate, viewMode, loadData]);
 
-    useEffect(() => {
-        if (searchParams?.get("new") === "1") {
-            setIsCreateOpen(true);
-            const prePatId = searchParams.get("patientId");
-            if (prePatId && patients.length > 0) {
-                const found = patients.find(p => p.id === prePatId);
-                if (found) {
-                    setNewApp(prev => ({
-                        ...prev,
-                        patientId: found.id,
-                        patientName: found.name,
-                        patientPhone: found.phone || ""
-                    }));
-                }
-            }
+    const openCreateModal = useCallback((overrides = {}) => {
+        setFormError("");
+        setCoherenceHint("");
+        setExistingSameApp(null);
+        clientRequestIdRef.current = makeClientRequestId();
+        const defaultLoc = clinicConfig?.locations?.[0]?.id || "sede_principal";
+        setNewApp(prev => ({
+            ...prev,
+            locationId: prev.locationId || defaultLoc,
+            date: selectedDate,
+            ...overrides
+        }));
+        setIsCreateOpen(true);
+    }, [clinicConfig, selectedDate]);
+
+    const closeCreateModal = useCallback(() => {
+        setIsCreateOpen(false);
+        setFormError("");
+        setCoherenceHint("");
+        setExistingSameApp(null);
+        if (searchParams?.get("new") === "1" || searchParams?.get("patientId")) {
+            router.replace("/dashboard/vitacore/turnos", { scroll: false });
         }
-    }, [searchParams, patients]);
+    }, [router, searchParams]);
+
+    // Prefill from ?new=1&patientId=... STRICTLY ONCE per navigation (never re-opens modal on patient list refresh!)
+    useEffect(() => {
+        const isNewParam = searchParams?.get("new") === "1";
+        if (!isNewParam) {
+            prefillConsumedKeyRef.current = "";
+            return;
+        }
+        const prePatId = searchParams.get("patientId") || "";
+        const prefillKey = `new=1&patientId=${prePatId}`;
+        if (prefillConsumedKeyRef.current === prefillKey) return;
+        // Wait for patients to load if a specific patientId was requested
+        if (prePatId && patients.length === 0) return;
+
+        prefillConsumedKeyRef.current = prefillKey;
+        const found = prePatId ? patients.find(p => p.id === prePatId) : null;
+        openCreateModal(
+            found
+                ? { patientId: found.id, patientName: found.name, patientPhone: found.phone || "" }
+                : {}
+        );
+        router.replace("/dashboard/vitacore/turnos", { scroll: false });
+    }, [searchParams, patients, openCreateModal, router]);
 
     // Load live slot availability when date/professional/duration changes in create modal
     useEffect(() => {
@@ -215,6 +269,154 @@ function VitacoreTurnosContent() {
     const canClinical = ["cliente", "admin", "user", "vitacore-professional"].includes(currentUser?.role);
     const canBilling = ["cliente", "admin", "user", "vitacore-admin", "vitacore-receptionist"].includes(currentUser?.role);
 
+    const clinicalProfessionals = useMemo(
+        () => professionals.filter(p => !["vitacore-receptionist", "vitacore-admin"].includes(p.role)),
+        [professionals]
+    );
+
+    const selectedProfObj = useMemo(
+        () => clinicalProfessionals.find(p => p.accountId === newApp.professionalId || p.id === newApp.professionalId) || null,
+        [clinicalProfessionals, newApp.professionalId]
+    );
+
+    const activeServices = useMemo(
+        () => services.filter(s => s.active !== false),
+        [services]
+    );
+
+    const compatibleServices = useMemo(
+        () => activeServices.filter(s => isServiceCompatibleWithProfessional(s, selectedProfObj)),
+        [activeServices, selectedProfObj]
+    );
+
+    const selectedServiceObj = useMemo(
+        () => activeServices.find(s => s.id === newApp.serviceId) || null,
+        [activeServices, newApp.serviceId]
+    );
+
+    const allResources = useMemo(
+        () => clinicConfig?.resources || [],
+        [clinicConfig]
+    );
+
+    const compatibleResources = useMemo(
+        () => allResources.filter(r =>
+            isResourceCompatibleWithContext({
+                resource: r,
+                prof: selectedProfObj,
+                service: selectedServiceObj,
+                professionals: clinicalProfessionals,
+                scheduleRules
+            })
+        ),
+        [allResources, selectedProfObj, selectedServiceObj, clinicalProfessionals, scheduleRules]
+    );
+
+    const handleProfessionalSelect = (nextProfId) => {
+        const nextProf = clinicalProfessionals.find(p => p.accountId === nextProfId || p.id === nextProfId) || null;
+        const cleared = [];
+
+        let nextServiceId = newApp.serviceId;
+        let nextServiceObj = activeServices.find(s => s.id === nextServiceId) || null;
+        if (nextServiceObj && !isServiceCompatibleWithProfessional(nextServiceObj, nextProf)) {
+            cleared.push(`prestación "${nextServiceObj.name}"`);
+            nextServiceId = "";
+            nextServiceObj = null;
+        }
+
+        let nextResourceId = newApp.resourceId;
+        const curResObj = allResources.find(r => r.id === nextResourceId) || null;
+        if (curResObj && !isResourceCompatibleWithContext({
+            resource: curResObj,
+            prof: nextProf,
+            service: nextServiceObj,
+            professionals: clinicalProfessionals,
+            scheduleRules
+        })) {
+            cleared.push(`recurso "${curResObj.name}"`);
+            nextResourceId = "";
+        }
+
+        // Auto-align location to professional's configured schedule rule if available
+        let nextLocationId = newApp.locationId;
+        if (nextProf) {
+            const profRule = scheduleRules.find(
+                r => r.active !== false && (r.professionalId === nextProf.accountId || r.professionalId === nextProf.id)
+            );
+            if (profRule?.locationId) {
+                nextLocationId = profRule.locationId;
+            }
+            // If current resource belongs to a different location than nextLocationId, clear it
+            const nextResObj = allResources.find(r => r.id === nextResourceId) || null;
+            if (nextResObj?.locationId && nextLocationId && nextResObj.locationId !== nextLocationId) {
+                if (!cleared.some(c => c.includes(nextResObj.name))) cleared.push(`recurso "${nextResObj.name}"`);
+                nextResourceId = "";
+            }
+        }
+
+        setCoherenceHint(
+            cleared.length > 0
+                ? `Se limpió selección incompatible con el profesional elegido: ${cleared.join(" y ")}.`
+                : ""
+        );
+        setFormError("");
+        setExistingSameApp(null);
+        clientRequestIdRef.current = makeClientRequestId();
+        setNewApp(prev => ({
+            ...prev,
+            professionalId: nextProfId,
+            serviceId: nextServiceId,
+            resourceId: nextResourceId,
+            locationId: nextLocationId
+        }));
+    };
+
+    const handleServiceSelect = (nextServiceId) => {
+        const svc = activeServices.find(s => s.id === nextServiceId) || null;
+        let nextResourceId = newApp.resourceId;
+        const curResObj = allResources.find(r => r.id === nextResourceId) || null;
+        let hint = "";
+        if (curResObj && !isResourceCompatibleWithContext({
+            resource: curResObj,
+            prof: selectedProfObj,
+            service: svc,
+            professionals: clinicalProfessionals,
+            scheduleRules
+        })) {
+            nextResourceId = "";
+            hint = `Se limpió el recurso "${curResObj.name}" por ser incompatible con la prestación seleccionada.`;
+        }
+        setCoherenceHint(hint);
+        setFormError("");
+        setExistingSameApp(null);
+        clientRequestIdRef.current = makeClientRequestId();
+        setNewApp(prev => ({
+            ...prev,
+            serviceId: nextServiceId,
+            durationMinutes: svc ? svc.durationMinutes : prev.durationMinutes,
+            resourceId: nextResourceId
+        }));
+    };
+
+    const focusAppointmentInAgenda = (app) => {
+        if (!app) return;
+        closeCreateModal();
+        if (app.date && app.date !== selectedDate) {
+            setSelectedDate(app.date);
+        }
+        setHighlightedAppointmentId(app.id);
+        setConfirmedBanner({
+            appointmentId: app.id,
+            patientId: app.patientId || null,
+            patientName: app.patientName,
+            professionalName: app.professionalName || "Director Clínico",
+            serviceName: app.serviceName || app.consultationType || "Consulta",
+            date: app.date,
+            time: app.time,
+            alreadyRegistered: true
+        });
+    };
+
     const shiftDate = (days) => {
         const d = new Date(`${selectedDate}T00:00:00Z`);
         d.setUTCDate(d.getUTCDate() + days);
@@ -243,7 +445,7 @@ function VitacoreTurnosContent() {
                 router.push(`/dashboard/vitacore/${app.patientId}?appointmentId=${encodeURIComponent(app.id)}`);
                 return;
             }
-            await loadData(currentUser, selectedDate, viewMode);
+            await loadData(currentUser, selectedDate, viewMode, { silent: true });
         } catch {
             setError("Error de conexión al actualizar estado.");
         }
@@ -251,23 +453,33 @@ function VitacoreTurnosContent() {
 
     const handleCreate = async (e) => {
         e.preventDefault();
+        if (submitLockRef.current || submitting) return;
         setFormError("");
+        setExistingSameApp(null);
+
         if (!newApp.patientName.trim() || !newApp.date || !newApp.time) {
             setFormError("Paciente, fecha y hora son obligatorios.");
             return;
         }
+
+        submitLockRef.current = true;
+        setSubmitting(true);
         try {
-            setSubmitting(true);
-            const prof = professionals.find(p => p.id === newApp.professionalId || p.accountId === newApp.professionalId);
+            const prof = selectedProfObj;
             const loc = (clinicConfig?.locations || []).find(l => l.id === newApp.locationId);
-            const resItem = (clinicConfig?.resources || []).find(r => r.id === newApp.resourceId);
-            const svc = services.find(s => s.id === newApp.serviceId);
+            const resItem = allResources.find(r => r.id === newApp.resourceId);
+            const svc = selectedServiceObj;
+
+            if (!clientRequestIdRef.current) {
+                clientRequestIdRef.current = makeClientRequestId();
+            }
 
             const res = await fetch("/api/vitacore/appointments", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     userId: tenantId,
+                    clientRequestId: clientRequestIdRef.current,
                     appointment: {
                         patientId: newApp.patientId || null,
                         patientName: newApp.patientName.trim(),
@@ -278,8 +490,8 @@ function VitacoreTurnosContent() {
                         serviceId: svc?.id || null,
                         serviceName: svc?.name || "Consulta General",
                         consultationType: svc?.name || "Consulta General",
-                        locationId: newApp.locationId || "sede_principal",
-                        locationName: loc?.name || "Sede Principal",
+                        locationId: newApp.locationId || clinicConfig?.locations?.[0]?.id || "sede_principal",
+                        locationName: loc?.name || clinicConfig?.locations?.[0]?.name || "Sede Principal",
                         resourceId: newApp.resourceId || null,
                         resourceName: resItem?.name || null,
                         date: newApp.date,
@@ -290,17 +502,47 @@ function VitacoreTurnosContent() {
                 })
             });
             const data = await res.json();
+
             if (!res.ok) {
-                setFormError(data.error || "No se pudo agendar el turno.");
+                if (data.alreadyRegistered && data.existingAppointment) {
+                    setExistingSameApp(data.existingAppointment);
+                    setFormError("");
+                } else {
+                    setFormError(data.error || "No se pudo agendar el turno.");
+                }
                 return;
             }
-            setIsCreateOpen(false);
-            setNotice("Turno agendado correctamente sin solapamientos.");
-            setSelectedDate(newApp.date);
-            await loadData(currentUser, newApp.date, viewMode);
+
+            const savedApp = data.appointment;
+            closeCreateModal();
+            setNotice("");
+            setConfirmedBanner({
+                appointmentId: savedApp.id,
+                patientId: savedApp.patientId || null,
+                patientName: savedApp.patientName,
+                professionalName: savedApp.professionalName || prof?.nombre || "Director Clínico",
+                serviceName: savedApp.serviceName || savedApp.consultationType || "Consulta",
+                date: savedApp.date,
+                time: savedApp.time,
+                alreadyRegistered: Boolean(data.alreadyRegistered)
+            });
+            setHighlightedAppointmentId(savedApp.id);
+
+            // Optimistically show newly created appointment without jarring full-list wipe
+            if (savedApp.date === selectedDate || viewMode === "week") {
+                setAppointments(prev => {
+                    const exists = prev.some(a => a.id === savedApp.id);
+                    const next = exists ? prev.map(a => (a.id === savedApp.id ? savedApp : a)) : [...prev, savedApp];
+                    return next.sort((a, b) => `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`));
+                });
+                await loadData(currentUser, selectedDate, viewMode, { silent: true });
+            } else {
+                setSelectedDate(savedApp.date);
+            }
         } catch {
-            setFormError("Error de conexión.");
+            setFormError("Error de conexión al guardar el turno. Podés reintentar sin riesgo de duplicación.");
         } finally {
+            submitLockRef.current = false;
             setSubmitting(false);
         }
     };
@@ -379,11 +621,7 @@ function VitacoreTurnosContent() {
                 actionButton={
                     <button
                         type="button"
-                        onClick={() => {
-                            setFormError("");
-                            setNewApp(prev => ({ ...prev, date: selectedDate }));
-                            setIsCreateOpen(true);
-                        }}
+                        onClick={() => openCreateModal()}
                         className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-sm cursor-pointer"
                     >
                         <Plus className="h-4 w-4" />
@@ -393,15 +631,59 @@ function VitacoreTurnosContent() {
             />
 
             {error && (
-                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                <div role="alert" className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300 flex items-center gap-2">
                     <AlertCircle className="h-4 w-4 shrink-0" />
                     <span>{error}</span>
                 </div>
             )}
+            {confirmedBanner && (
+                <div
+                    role="status"
+                    data-testid="appointment-confirmed-banner"
+                    className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border-2 border-emerald-400 dark:border-emerald-700 text-xs text-emerald-900 dark:text-emerald-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm"
+                >
+                    <div className="flex items-start gap-2.5">
+                        <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                        <div className="space-y-0.5">
+                            <div className="font-extrabold text-sm text-emerald-800 dark:text-emerald-200">
+                                {confirmedBanner.alreadyRegistered
+                                    ? "Este turno ya se encuentra registrado"
+                                    : "Turno confirmado y agendado correctamente"}
+                            </div>
+                            <div className="font-semibold">
+                                Paciente: <strong>{confirmedBanner.patientName}</strong> · Profesional: <strong>{confirmedBanner.professionalName}</strong> · Fecha: <strong className="font-mono">{confirmedBanner.date}</strong> · Horario: <strong className="font-mono">{confirmedBanner.time}</strong>
+                            </div>
+                            {confirmedBanner.serviceName && (
+                                <div className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                                    Prestación: {confirmedBanner.serviceName}
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                        {confirmedBanner.patientId && (
+                            <Link
+                                href={`/dashboard/vitacore/${confirmedBanner.patientId}`}
+                                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px]"
+                            >
+                                Ver ficha del paciente
+                            </Link>
+                        )}
+                        <button
+                            type="button"
+                            onClick={() => setConfirmedBanner(null)}
+                            className="p-1.5 rounded-lg text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
+                            aria-label="Cerrar confirmación"
+                        >
+                            <X className="h-4 w-4" />
+                        </button>
+                    </div>
+                </div>
+            )}
             {notice && (
-                <div className="p-3.5 rounded-xl bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 text-xs font-semibold text-teal-800 dark:text-teal-300 flex items-center justify-between gap-2">
-                    <span>{notice}</span>
-                    <button type="button" onClick={() => setNotice("")} className="text-teal-600 hover:text-teal-800"><X className="h-3.5 w-3.5" /></button>
+                <div role="status" className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 shrink-0" />{notice}</span>
+                    <button type="button" onClick={() => setNotice("")} className="text-emerald-600 hover:text-emerald-800"><X className="h-3.5 w-3.5" /></button>
                 </div>
             )}
 
@@ -456,7 +738,7 @@ function VitacoreTurnosContent() {
                         className="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-semibold"
                     >
                         <option value="">Todos los profesionales</option>
-                        {professionals.filter(p => p.role !== "vitacore-receptionist").map(p => (
+                        {clinicalProfessionals.map(p => (
                             <option key={p.id} value={p.accountId || p.id}>{p.nombre} ({p.specialty || "General"})</option>
                         ))}
                     </select>
@@ -564,7 +846,7 @@ function VitacoreTurnosContent() {
                             <p className="text-sm font-bold text-slate-600 dark:text-slate-300">No hay turnos registrados para {selectedDate}</p>
                             <button
                                 type="button"
-                                onClick={() => setIsCreateOpen(true)}
+                                onClick={() => openCreateModal()}
                                 className="text-xs font-bold text-teal-600 hover:underline"
                             >
                                 + Agendar un turno en esta fecha
@@ -575,7 +857,15 @@ function VitacoreTurnosContent() {
                             const badge = STATUS_META[app.status] || STATUS_META.reservado;
                             const rem = REMINDER_BADGE[app.reminderStatus || "sin_enviar"] || REMINDER_BADGE.sin_enviar;
                             return (
-                                <div key={app.id} className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                                <div
+                                    key={app.id}
+                                    data-appointment-id={app.id}
+                                    className={`p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 transition-colors ${
+                                        highlightedAppointmentId === app.id
+                                            ? "bg-emerald-50/80 dark:bg-emerald-950/30 ring-1 ring-inset ring-emerald-400/70"
+                                            : ""
+                                    }`}
+                                >
                                     <div className="flex items-start gap-3.5 min-w-0">
                                         <div className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-center shrink-0">
                                             <div className="text-sm font-black font-mono">{app.time}</div>
@@ -693,16 +983,58 @@ function VitacoreTurnosContent() {
             {/* Create Appointment Modal */}
             {isCreateOpen && (
                 <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-                    <div onClick={() => setIsCreateOpen(false)} className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
+                    <div onClick={closeCreateModal} className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
                     <form onSubmit={handleCreate} className="relative z-10 w-full max-w-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto text-xs">
                         <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
                             <h3 className="text-base font-extrabold">Agendar Nuevo Turno</h3>
-                            <button type="button" onClick={() => setIsCreateOpen(false)}><X className="h-4 w-4" /></button>
+                            <button type="button" onClick={closeCreateModal}><X className="h-4 w-4" /></button>
                         </div>
 
+                        {existingSameApp && (
+                            <div
+                                role="status"
+                                data-testid="already-registered-card"
+                                className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-100 space-y-2"
+                            >
+                                <div className="flex items-start gap-2 font-bold">
+                                    <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
+                                    <div>
+                                        <div>Este turno ya se encuentra registrado en la agenda</div>
+                                        <div className="text-[11px] font-medium text-emerald-800 dark:text-emerald-200 mt-0.5">
+                                            {existingSameApp.patientName} · {existingSameApp.professionalName} · {existingSameApp.date} {existingSameApp.time}
+                                        </div>
+                                    </div>
+                                </div>
+                                <div className="flex flex-wrap gap-2 pl-6">
+                                    <button
+                                        type="button"
+                                        onClick={() => focusAppointmentInAgenda(existingSameApp)}
+                                        className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px]"
+                                    >
+                                        Ver turno en agenda
+                                    </button>
+                                    {existingSameApp.patientId && (
+                                        <Link
+                                            href={`/dashboard/vitacore/${existingSameApp.patientId}`}
+                                            className="px-3 py-1 rounded-lg border border-emerald-400 text-emerald-800 dark:text-emerald-200 font-bold text-[11px]"
+                                        >
+                                            Ir a ficha del paciente
+                                        </Link>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+
                         {formError && (
-                            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-semibold">
-                                {formError}
+                            <div role="alert" className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-semibold flex items-start gap-2">
+                                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                                <span>{formError}</span>
+                            </div>
+                        )}
+
+                        {coherenceHint && (
+                            <div className="p-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200 font-medium text-[11px]">
+                                {coherenceHint}
                             </div>
                         )}
 
@@ -713,6 +1045,8 @@ function VitacoreTurnosContent() {
                                     value={newApp.patientId}
                                     onChange={(e) => {
                                         const found = patients.find(p => p.id === e.target.value);
+                                        clientRequestIdRef.current = makeClientRequestId();
+                                        setExistingSameApp(null);
                                         setNewApp(prev => ({
                                             ...prev,
                                             patientId: e.target.value,
@@ -735,7 +1069,10 @@ function VitacoreTurnosContent() {
                                     type="text"
                                     required
                                     value={newApp.patientName}
-                                    onChange={(e) => setNewApp(prev => ({ ...prev, patientName: e.target.value }))}
+                                    onChange={(e) => {
+                                        clientRequestIdRef.current = makeClientRequestId();
+                                        setNewApp(prev => ({ ...prev, patientName: e.target.value }));
+                                    }}
                                     className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
                                 />
                             </div>
@@ -752,12 +1089,13 @@ function VitacoreTurnosContent() {
                             <div className="space-y-1">
                                 <label className="font-bold text-slate-500 uppercase">Profesional</label>
                                 <select
+                                    aria-label="Profesional del turno"
                                     value={newApp.professionalId}
-                                    onChange={(e) => setNewApp(prev => ({ ...prev, professionalId: e.target.value }))}
+                                    onChange={(e) => handleProfessionalSelect(e.target.value)}
                                     className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
                                 >
                                     <option value="">Director Clínico / Sin asignar</option>
-                                    {professionals.filter(p => p.role !== "vitacore-receptionist").map(p => (
+                                    {clinicalProfessionals.map(p => (
                                         <option key={p.id} value={p.accountId || p.id}>{p.nombre} ({p.specialty || "General"})</option>
                                     ))}
                                 </select>
@@ -766,19 +1104,13 @@ function VitacoreTurnosContent() {
                             <div className="space-y-1">
                                 <label className="font-bold text-slate-500 uppercase">Prestación / Servicio</label>
                                 <select
+                                    aria-label="Prestación del turno"
                                     value={newApp.serviceId}
-                                    onChange={(e) => {
-                                        const svc = services.find(s => s.id === e.target.value);
-                                        setNewApp(prev => ({
-                                            ...prev,
-                                            serviceId: e.target.value,
-                                            durationMinutes: svc ? svc.durationMinutes : prev.durationMinutes
-                                        }));
-                                    }}
+                                    onChange={(e) => handleServiceSelect(e.target.value)}
                                     className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
                                 >
                                     <option value="">Consulta General (30 min)</option>
-                                    {services.filter(s => s.active !== false).map(s => (
+                                    {compatibleServices.map(s => (
                                         <option key={s.id} value={s.id}>{s.name} ({s.durationMinutes} min · ${s.basePrice})</option>
                                     ))}
                                 </select>
@@ -790,7 +1122,11 @@ function VitacoreTurnosContent() {
                                     type="date"
                                     required
                                     value={newApp.date}
-                                    onChange={(e) => setNewApp(prev => ({ ...prev, date: e.target.value }))}
+                                    onChange={(e) => {
+                                        clientRequestIdRef.current = makeClientRequestId();
+                                        setExistingSameApp(null);
+                                        setNewApp(prev => ({ ...prev, date: e.target.value }));
+                                    }}
                                     className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
                                 />
                             </div>
@@ -801,7 +1137,11 @@ function VitacoreTurnosContent() {
                                         type="time"
                                         required
                                         value={newApp.time}
-                                        onChange={(e) => setNewApp(prev => ({ ...prev, time: e.target.value }))}
+                                        onChange={(e) => {
+                                            clientRequestIdRef.current = makeClientRequestId();
+                                            setExistingSameApp(null);
+                                            setNewApp(prev => ({ ...prev, time: e.target.value }));
+                                        }}
                                         className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
                                     />
                                 </div>
@@ -819,13 +1159,23 @@ function VitacoreTurnosContent() {
                                 </div>
                             </div>
 
-                            {(clinicConfig?.locations?.length > 0 || clinicConfig?.resources?.length > 0) && (
+                            {(clinicConfig?.locations?.length > 0 || allResources.length > 0) && (
                                 <>
                                     <div className="space-y-1">
                                         <label className="font-bold text-slate-500 uppercase">Sede</label>
                                         <select
+                                            aria-label="Sede del turno"
                                             value={newApp.locationId}
-                                            onChange={(e) => setNewApp(prev => ({ ...prev, locationId: e.target.value }))}
+                                            onChange={(e) => {
+                                                const nextLoc = e.target.value;
+                                                const curRes = allResources.find(r => r.id === newApp.resourceId);
+                                                const clearRes = curRes?.locationId && curRes.locationId !== nextLoc;
+                                                setNewApp(prev => ({
+                                                    ...prev,
+                                                    locationId: nextLoc,
+                                                    resourceId: clearRes ? "" : prev.resourceId
+                                                }));
+                                            }}
                                             className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
                                         >
                                             {(clinicConfig?.locations || [{ id: "sede_principal", name: "Sede Principal" }]).map(l => (
@@ -836,12 +1186,20 @@ function VitacoreTurnosContent() {
                                     <div className="space-y-1">
                                         <label className="font-bold text-slate-500 uppercase">Consultorio / Recurso compartido</label>
                                         <select
+                                            aria-label="Recurso del turno"
                                             value={newApp.resourceId}
-                                            onChange={(e) => setNewApp(prev => ({ ...prev, resourceId: e.target.value }))}
+                                            onChange={(e) => {
+                                                const chosenRes = allResources.find(r => r.id === e.target.value);
+                                                setNewApp(prev => ({
+                                                    ...prev,
+                                                    resourceId: e.target.value,
+                                                    locationId: chosenRes?.locationId || prev.locationId
+                                                }));
+                                            }}
                                             className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
                                         >
                                             <option value="">Sin recurso específico</option>
-                                            {(clinicConfig?.resources || []).map(r => (
+                                            {compatibleResources.map(r => (
                                                 <option key={r.id} value={r.id}>{r.name}</option>
                                             ))}
                                         </select>
@@ -865,7 +1223,11 @@ function VitacoreTurnosContent() {
                                             key={slot.time}
                                             type="button"
                                             disabled={slot.status !== "available"}
-                                            onClick={() => setNewApp(prev => ({ ...prev, time: slot.time }))}
+                                            onClick={() => {
+                                                clientRequestIdRef.current = makeClientRequestId();
+                                                setExistingSameApp(null);
+                                                setNewApp(prev => ({ ...prev, time: slot.time }));
+                                            }}
                                             className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border ${
                                                 slot.status !== "available"
                                                     ? "bg-slate-100 dark:bg-slate-800 text-slate-400 border-transparent line-through cursor-not-allowed"
@@ -894,11 +1256,11 @@ function VitacoreTurnosContent() {
                         </div>
 
                         <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                            <button type="button" onClick={() => setIsCreateOpen(false)} className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 font-bold">
+                            <button type="button" onClick={closeCreateModal} disabled={submitting} className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 font-bold disabled:opacity-50">
                                 Cancelar
                             </button>
                             <button type="submit" disabled={submitting} className="px-5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold disabled:opacity-50">
-                                {submitting ? "Guardando..." : "Confirmar Turno"}
+                                {submitting ? "Guardando turno..." : "Confirmar Turno"}
                             </button>
                         </div>
                     </form>

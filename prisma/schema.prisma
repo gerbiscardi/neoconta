@@ -161,6 +161,7 @@ model Appointment {
   professionalName      String?
   professionalSpecialty String?
   notes                 String?
+  clientRequestId       String?   // Idempotency key to prevent duplicate appointments on retries
   createdBy             String?
   updatedBy             String?
   cancelledAt           DateTime?
@@ -172,6 +173,7 @@ model Appointment {
   @@index([userId, professionalId, date])
   @@index([userId, patientId])
   @@index([userId, status])
+  @@index([userId, clientRequestId])
 }
 
 model Prescription {
