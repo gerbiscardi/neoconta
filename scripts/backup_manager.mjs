@@ -122,6 +122,22 @@ export function createEncryptedSnapshot(outputEncPath, passphrase = DEFAULT_PASS
     }
   }
 
+  // 3b. Pack server infrastructure configs (Nginx, PM2, crontab, cron scripts, manifests)
+  const vpsInfraDir = 'backups/vps_live_production_snapshot/infra';
+  if (fs.existsSync(vpsInfraDir)) {
+    const infraFiles = getAllFiles(vpsInfraDir);
+    for (const file of infraFiles) {
+      const buf = fs.readFileSync(file.fullPath);
+      const targetRel = `infra/${file.relPath}`;
+      bundle.files[targetRel] = buf.toString('base64');
+      bundle.metadata[targetRel] = {
+        size: buf.length,
+        sha256: crypto.createHash('sha256').update(buf).digest('hex')
+      };
+    }
+    console.log(`✓ Packed Infrastructure Configs: ${infraFiles.length} server config files (Nginx/PM2/cron)`);
+  }
+
   // 4. Compress bundle
   const jsonString = JSON.stringify(bundle);
   const jsonBuffer = Buffer.from(jsonString, 'utf8');

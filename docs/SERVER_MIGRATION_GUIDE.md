@@ -48,17 +48,17 @@ chmod +x deploy/setup_server.sh
 *El script instala Node.js 22 LTS, PM2, Python 3, venv, Nginx, Certbot y configura el cortafuegos UFW.*
 
 ### Paso 2: Desencriptar y Restaurar Datos Operativos
-El repositorio incluye el snapshot cifrado (`backups/system_snapshot.enc`) que contiene la base de datos SQLite, todos los usuarios, certificados y facturas:
+El repositorio incluye el snapshot cifrado (`backups/system_snapshot.enc`, actualizado al **2026-12-22**) que contiene la base de datos SQLite productiva, todos los usuarios, certificados AFIP/ARCA, facturas, variables `.env*` y configuraciones de infraestructura (`infra/`: Nginx, PM2 y crontab):
 ```bash
-# Ejecutar restauración
-node scripts/restore_system.mjs
+# Ejecutar restauración con la clave de recuperación resguardada localmente
+node scripts/restore_system.mjs --key "<CLAVE_DE_RECUPERACION>"
 ```
-*(Si utiliza una clave personalizada, puede pasarla con `--key "TU_CLAVE"` o configurar `MIGRATION_KEY` en el entorno).*
+*(También puede pasarse por variable de entorno `MIGRATION_KEY="<CLAVE_DE_RECUPERACION>" node scripts/restore_system.mjs`).*
 
 Al finalizar, el script verificará:
-- La creación de `prisma/neoconta.db` con sus 11 tablas y registros verificados.
-- La restauración del directorio `data/` con todos los certificados fiscales AFIP, tokens y usuarios.
-- La restauración de `.env.production` con las variables maestras.
+- La creación de `prisma/neoconta.db` con sus 11 tablas y registros verificados (`PRAGMA integrity_check = ok`).
+- La restauración del directorio `data/` con todos los certificados fiscales AFIP/ARCA, claves privadas, historiales, ledgers y usuarios.
+- La restauración de `.env`, `.env.local`, `.env.production` y la carpeta `infra/` (`nginx_default.conf`, `crontab.txt`, `run_shadow_ledger_cron.sh`, `pm2_dump.json`).
 
 ### Paso 3: Instalación de Dependencias y Compilación
 ```bash
@@ -98,12 +98,12 @@ systemctl reload nginx
 
 ## 4. MÉTODO 2: MIGRACIÓN MEDIANTE EL ARCHIVO ZIP COMPLETO
 
-Si prefiere transferir el backup completo generado en su computadora (`NEOCONTA_BACKUP_COMPLETO_20261127.zip` ubicado en el Escritorio):
+Si prefiere transferir el backup completo generado en su computadora (`NEOCONTA_BACKUP_COMPLETO_20261222.zip` ubicado en el Escritorio):
 
 ### Paso 1: Subir el archivo al nuevo servidor
 Desde PowerShell en su computadora local:
 ```powershell
-scp "C:\Users\Germán Biscardi\Desktop\NEOCONTA_BACKUP_COMPLETO_20261127.zip" root@IP_DEL_NUEVO_SERVIDOR:/var/www/
+scp "C:\Users\Germán Biscardi\Desktop\NEOCONTA_BACKUP_COMPLETO_20261222.zip" root@IP_DEL_NUEVO_SERVIDOR:/var/www/
 ```
 
 ### Paso 2: Descomprimir y Ejecutar Restauración
@@ -111,14 +111,14 @@ En el nuevo servidor:
 ```bash
 cd /var/www
 apt-get install -y unzip
-unzip NEOCONTA_BACKUP_COMPLETO_20261127.zip -d neoconta
+unzip NEOCONTA_BACKUP_COMPLETO_20261222.zip -d neoconta
 cd neoconta
 
 # Dar permisos y ejecutar script de aprovisionamiento
 chmod +x deploy/setup_server.sh
 ./deploy/setup_server.sh
 
-# Restaurar datos y compilar
+# Restaurar datos, infraestructura (Nginx/crontab/PM2) y compilar
 chmod +x restore_server.sh
 ./restore_server.sh
 
@@ -130,12 +130,12 @@ certbot --nginx -d neoconta.com.ar -d www.neoconta.com.ar
 
 ## 5. DICCIONARIO MÉDICO PESADO (VITACORE)
 
-El archivo `data/glosario_medico_bilingue.sqlite` (1.85 GB) es un catálogo estático de terminología médica.
+El archivo `data/glosario_medico_bilingue.sqlite` (1.85 GB) es un catálogo estático de terminología médica (SHA-256 verificado bit a bit contra el VPS).
 - Se encuentra 100% preservado en la carpeta de backup local en su computadora:
-  `backups/NEOCONTA_LOCAL_SYSTEM_BACKUP_20261127/data/glosario_medico_bilingue.sqlite`
+  `C:\Users\Germán Biscardi\Backups\NEOCONTA_FULL_MIGRATION_20261222\data_static\glosario_medico_bilingue.sqlite`
 - Para transferirlo al nuevo servidor:
 ```powershell
-scp "C:\Users\Germán Biscardi\.gemini\antigravity\scratch\neoconta\backups\NEOCONTA_LOCAL_SYSTEM_BACKUP_20261127\data\glosario_medico_bilingue.sqlite" root@IP_DEL_NUEVO_SERVIDOR:/var/www/neoconta/data/
+scp "C:\Users\Germán Biscardi\Backups\NEOCONTA_FULL_MIGRATION_20261222\data_static\glosario_medico_bilingue.sqlite" root@IP_DEL_NUEVO_SERVIDOR:/var/www/neoconta/data/
 ```
 
 ---
